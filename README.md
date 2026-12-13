@@ -36,7 +36,10 @@ tiver) e já abre o painel no navegador no final.
    provedores na fila, mais tempo programando sem parar.
    - Quer mudar a prioridade? Use as setas **↑ ↓** — o **1º da fila** é o
      principal; os outros são reservas.
-   - Botão **Testar chave** confere na hora se a chave funciona.
+   - Botão **Testar chave** confere se a chave funciona. Modelos
+     gratuitos podem demorar para responder (o Kilo, até 2 minutos no
+     teste); se der "demorou demais", não é sua internet — tente de novo
+     ou deixe esse provedor mais para baixo na fila.
    - Achou outra API gratuita? Adicione no cartão **"Outro provedor"**.
 3. **Escolha a pasta do projeto:** no cartão *"Programar agora"*, clique em
    **📂 Escolher pasta** e navegue até a pasta do seu projeto (ou cole o

@@ -24,6 +24,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -53,6 +54,9 @@ PAINEL_PORT = 4001
 #   api_base    -> endereço da API (só quando o LiteLLM precisa saber)
 #   teste_base  -> endereço compatível com OpenAI para o botão "Testar"
 #   pegar_chave -> página para criar a chave grátis
+#   teste_timeout (opcional) -> segundos que o botão "Testar" espera
+#   fila_timeout  (opcional) -> segundos que a fila espera esse provedor
+#                               antes de passar para o próximo
 # ---------------------------------------------------------------------------
 PROVEDORES = [
     {
@@ -73,13 +77,20 @@ PROVEDORES = [
         "descricao": "Modelos gratuitos com limite de 200 pedidos por hora. "
                      "Atenção: os modelos grátis podem registrar e usar o "
                      "que você manda para melhorar o serviço — só para "
-                     "estudo e projeto pessoal, nada de código sensível.",
+                     "estudo e projeto pessoal, nada de código sensível. "
+                     "Pode demorar para responder: deixe mais para baixo "
+                     "na fila.",
         "env": "KILO_API_KEY",
         "modelo": "kilo-auto/free",
         "prefixo": "openai/",
         "api_base": "https://ai-gateway.kilo.ai/api/v1",
         "teste_base": "https://ai-gateway.kilo.ai/api/v1",
         "pegar_chave": "https://app.kilo.ai",
+        # O modelo grátis do Kilo às vezes demora muito para responder:
+        # o teste espera até 2 min, mas na fila ele só segura 60s antes
+        # de passar para o próximo provedor.
+        "teste_timeout": 120,
+        "fila_timeout": 60,
     },
     {
         "id": "openrouter",
@@ -323,6 +334,7 @@ def fila_ativa(estado, env):
                     "modelo_litellm": "openai/" + pers["modelo"].strip(),
                     "api_base": pers["endereco"].strip().rstrip("/"),
                     "env": CUSTOM_ENV,
+                    "timeout": None,
                 })
             continue
         prov = POR_ID[pid]
@@ -334,6 +346,7 @@ def fila_ativa(estado, env):
                 "modelo_litellm": prov["prefixo"] + dados["modelo"].strip(),
                 "api_base": prov["api_base"],
                 "env": prov["env"],
+                "timeout": prov.get("fila_timeout"),
             })
     return fila
 
@@ -370,6 +383,13 @@ def gerar_config_yaml(estado, env):
             if item["api_base"]:
                 linhas.append(f"      api_base: {json.dumps(item['api_base'])}")
             linhas.append(f"      api_key: os.environ/{item['env']}")
+            if item.get("timeout"):
+                # Provedor lento (ex.: Kilo): se ele travar, a fila passa
+                # para o próximo em vez de esperar o limite geral de 180s.
+                # "timeout" limita a resposta completa e "stream_timeout"
+                # limita a espera pelo primeiro pedaço da resposta.
+                linhas.append(f"      timeout: {int(item['timeout'])}")
+                linhas.append(f"      stream_timeout: {int(item['timeout'])}")
             linhas.append("")
         linhas.append("router_settings:")
         linhas.append("  routing_strategy: simple-shuffle")
@@ -512,8 +532,24 @@ def reiniciar_proxy_se_ligado():
 # ---------------------------------------------------------------------------
 # Teste de chave (chamada mínima real à API do provedor)
 # ---------------------------------------------------------------------------
+def _eh_timeout(erro):
+    """True se o erro foi 'demorou demais', e não falha de conexão.
+    O urllib levanta timeout de vários jeitos: TimeoutError/socket.timeout
+    direto, ou URLError com o motivo (reason) sendo um timeout."""
+    if isinstance(erro, (TimeoutError, socket.timeout)):
+        return True
+    motivo = getattr(erro, "reason", None)
+    if isinstance(motivo, (TimeoutError, socket.timeout)):
+        return True
+    texto = str(motivo or erro).lower()
+    return "timed out" in texto or "timeout" in texto
+
+
 def testar_provedor(pid, chave_digitada="", personalizado=None):
     env = ler_env()
+    # Modelos gratuitos podem demorar: espera generosa no teste
+    # (Kilo até 2 min; os demais, 1 min).
+    timeout = 60
     if pid == CUSTOM_ID:
         pers = personalizado or ler_estado()["personalizado"]
         base = (pers.get("endereco") or "").strip().rstrip("/")
@@ -526,6 +562,7 @@ def testar_provedor(pid, chave_digitada="", personalizado=None):
         base = prov["teste_base"]
         modelo = ler_estado()["provedores"][pid]["modelo"]
         chave = chave_digitada.strip() or env.get(prov["env"], "")
+        timeout = int(prov.get("teste_timeout") or timeout)
     else:
         return False, "Provedor desconhecido."
     if not chave:
@@ -546,7 +583,7 @@ def testar_provedor(pid, chave_digitada="", personalizado=None):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             resp.read()
         return True, "Funcionou! A chave está válida e o modelo respondeu. ✓"
     except urllib.error.HTTPError as e:
@@ -563,7 +600,15 @@ def testar_provedor(pid, chave_digitada="", personalizado=None):
             return False, ("A chave é válida, mas o limite gratuito já foi "
                            "atingido por agora. Tente de novo mais tarde.")
         return False, f"O provedor respondeu com erro {e.code}. {detalhe}".strip()
-    except OSError:
+    except OSError as e:
+        if _eh_timeout(e):
+            espera = ("2 minutos" if timeout >= 120
+                      else f"{timeout} segundos")
+            return False, (
+                f"O modelo demorou demais para responder (esperei até "
+                f"{espera}). A conexão com o provedor funcionou, então "
+                "não parece ser sua internet: tente de novo mais tarde "
+                "ou deixe esse provedor mais para baixo na fila.")
         return False, ("Não consegui falar com o provedor. Confira sua "
                        "internet e tente de novo.")
 
@@ -896,7 +941,10 @@ function cardProvedor(p, posicao) {
   div.querySelector(".btn-sobe").onclick = () => mover(div, -1);
   div.querySelector(".btn-desce").onclick = () => mover(div, 1);
   div.querySelector(".btn-testar").onclick = async ev => {
-    const btn = ev.target; btn.disabled = true; btn.textContent = "Testando…";
+    const btn = ev.target; btn.disabled = true;
+    btn.textContent = p.id === "kilo"
+      ? "Testando… pode levar até 2 min"
+      : "Testando… pode demorar um pouco";
     const msg = div.querySelector(".msg-teste");
     msg.className = "msg"; msg.textContent = "";
     const corpo = {id: p.id, chave: div.querySelector(".f-chave").value};
