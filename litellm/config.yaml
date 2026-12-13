@@ -1,33 +1,44 @@
 # LiteLLM — fila de APIs gratuitas com troca automática (fallback)
-# Ordem: 100milionseek -> OpenRouter free -> NVIDIA NIM -> Groq
+# Ordem: 100milionseek -> OpenRouter free -> Google Gemini -> NVIDIA NIM -> Groq
 # Se um provedor devolver erro/limite (429), o LiteLLM tenta o próximo sozinho.
-# Apague/comente os blocos dos provedores que você não tem chave.
+#
+# Você NÃO precisa editar este arquivo na mão: abra o painel com o comando
+# "apis-gratis" (ou pelo menu de aplicativos, "APIs Grátis"), cole as chaves,
+# ligue/desligue provedores e mude a ordem da fila por lá. Ao salvar, o
+# painel gera a configuração sozinho em ~/.config/apis-gratis/config.yaml.
+# Este arquivo aqui é só o ponto de partida da primeira instalação.
 
 model_list:
   # Principal: DeepSeek V4.1 Flash via 100milionseek (terceiro, operador desconhecido)
   # Use só para código de estudo/projeto pessoal. Nunca mande senhas ou dados sensíveis.
   - model_name: coder
     litellm_params:
-      model: openai/deepseek-v4.1-flash-free
-      api_base: https://100milionseek.top/v1
+      model: "openai/deepseek-v4.1-flash-free"
+      api_base: "https://100milionseek.top/v1"
       api_key: os.environ/HMS_API_KEY
 
   # Reserva 1: OpenRouter, roteador de modelos gratuitos
   - model_name: coder-openrouter
     litellm_params:
-      model: openrouter/openrouter/free
+      model: "openrouter/openrouter/free"
       api_key: os.environ/OPENROUTER_API_KEY
 
-  # Reserva 2: NVIDIA NIM (catálogo gratuito para prototipagem)
+  # Reserva 2: Google Gemini (Flash, cota gratuita do AI Studio)
+  - model_name: coder-gemini
+    litellm_params:
+      model: "gemini/gemini-2.5-flash"
+      api_key: os.environ/GEMINI_API_KEY
+
+  # Reserva 3: NVIDIA NIM (catálogo gratuito para prototipagem)
   - model_name: coder-nvidia
     litellm_params:
-      model: nvidia_nim/z-ai/glm-5.2
+      model: "nvidia_nim/z-ai/glm-5.2"
       api_key: os.environ/NVIDIA_API_KEY
 
-  # Reserva 3: Groq (rápido, teto pequeno de tokens/min — bom para tarefas curtas)
+  # Reserva 4: Groq (rápido, teto pequeno de tokens/min — bom para tarefas curtas)
   - model_name: coder-groq
     litellm_params:
-      model: groq/openai/gpt-oss-120b
+      model: "groq/openai/gpt-oss-120b"
       api_key: os.environ/GROQ_API_KEY
 
 router_settings:
@@ -36,8 +47,9 @@ router_settings:
   allowed_fails: 2
   cooldown_time: 120
   fallbacks:
-    - coder: ["coder-openrouter", "coder-nvidia", "coder-groq"]
-    - coder-openrouter: ["coder-nvidia", "coder-groq"]
+    - coder: ["coder-openrouter", "coder-gemini", "coder-nvidia", "coder-groq"]
+    - coder-openrouter: ["coder-gemini", "coder-nvidia", "coder-groq"]
+    - coder-gemini: ["coder-nvidia", "coder-groq"]
     - coder-nvidia: ["coder-groq"]
     - coder-groq: []
 

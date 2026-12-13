@@ -1,49 +1,86 @@
-# APIs Grátis Setup
+# APIs Grátis 🚀
 
-Programar o dia todo com APIs gratuitas, com **troca automática** quando uma bate o limite.
+Programe o dia todo com **APIs gratuitas**, no **Claude Code** e no **OpenCode**,
+sem ficar parado quando uma API bate o limite.
 
-Um proxy local ([LiteLLM](https://github.com/BerriAI/litellm)) fica entre o [OpenCode](https://opencode.ai) e vários provedores gratuitos. Quando um provedor devolve erro ou limite (429), o LiteLLM tenta o próximo da fila sozinho — você não para de codar.
+Funciona assim: um "motor" no seu próprio computador recebe os pedidos do
+Claude Code/OpenCode e manda para a primeira API da fila. Se ela der erro ou
+bater o limite gratuito, o motor tenta a próxima **sozinho** — você nem percebe.
 
-**Fila padrão:** 100milionseek (DeepSeek V4.1 Flash) → OpenRouter `:free` → NVIDIA NIM → Groq
+**Fila padrão:** 100milionseek (DeepSeek grátis) → OpenRouter → Google Gemini → NVIDIA NIM → Groq
 
-## Instalação em 1 clique (Ubuntu)
+E o melhor: **você não precisa mexer em código**. Tudo é feito num painel
+visual, com botões.
+
+## Instalar (ou atualizar) — 1 comando
+
+Abra o terminal do Ubuntu, cole isto e aperte Enter:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Weverton-201/apis-gratis-setup/main/install.sh)
 ```
 
-O instalador:
+Ele instala o painel, o motor, o Claude Code e o OpenCode (o que ainda não
+tiver) e já abre o painel no navegador no final.
 
-1. Instala dependências básicas (`curl`, `git`, `python3`) se faltarem
-2. Instala o LiteLLM e o OpenCode (se ainda não tiver)
-3. Pergunta suas chaves gratuitas e salva em `~/.config/apis-gratis/.env` (permissão 600)
-4. Configura o OpenCode para usar o modelo `litellm/coder`
+> Já tinha instalado antes? Rode o mesmo comando: ele **atualiza tudo sem
+> apagar suas chaves** nem as suas escolhas do painel.
 
-## Uso
+## Usar — 3 passos
 
-```bash
-apis-gratis-start   # terminal 1: liga o proxy em http://127.0.0.1:4000
-opencode            # terminal 2: já entra no modelo com fallback
-```
+1. **Abra o programa:** menu de aplicativos do Ubuntu → **APIs Grátis**
+   (ou rode o comando `apis-gratis` no terminal).
+2. **Cole suas chaves:** cada provedor tem um link *"pegar chave grátis"*.
+   Crie a conta, copie a chave, cole no campo, ligue o provedor e clique em
+   **💾 Salvar tudo**. Você precisa de **pelo menos uma** chave — quanto mais
+   provedores na fila, mais tempo programando sem parar.
+   - Quer mudar a prioridade? Use as setas **↑ ↓** — o **1º da fila** é o
+     principal; os outros são reservas.
+   - Botão **Testar chave** confere na hora se a chave funciona.
+   - Achou outra API gratuita? Adicione no cartão **"Outro provedor"**.
+3. **Programe:** clique em **Abrir Claude Code** ou **Abrir OpenCode**.
+   O motor liga sozinho e o programa abre já configurado.
 
-## Onde pegar as chaves (grátis, sem cartão na maioria)
+Só isso. Se uma API bater o limite no meio do trabalho, a próxima assume.
+
+## Comandos (se preferir o terminal)
+
+| Comando | O que faz |
+|---|---|
+| `apis-gratis` | Abre o painel visual |
+| `apis-gratis-claude` | Abre o Claude Code usando a fila de APIs grátis |
+| `apis-gratis-start` | Liga só o motor, neste terminal (Ctrl+C desliga) |
+| `opencode` | OpenCode já configurado (com o motor ligado) |
+
+## Onde pegar as chaves (grátis)
 
 | Provedor | Cadastro | Observação |
 |---|---|---|
-| 100milionseek | https://100milionseek.top | 100M tokens/dia prometidos, mas é um terceiro de operador desconhecido — só para estudo/projeto pessoal, nunca dados sensíveis |
-| OpenRouter | https://openrouter.ai/keys | Modelos `:free`: 50 req/dia, ou 1.000/dia após comprar US$ 10 em créditos uma vez |
-| NVIDIA NIM | https://build.nvidia.com | Catálogo gratuito para prototipagem, ~40 req/min |
-| Groq | https://console.groq.com/keys | Muito rápido, teto pequeno de tokens/min |
+| 100milionseek | https://100milionseek.top | Promete 100M tokens/dia, mas é um terceiro de dono desconhecido — só para estudo/projeto pessoal |
+| OpenRouter | https://openrouter.ai/keys | Modelos grátis com limite diário de pedidos |
+| Google Gemini | https://aistudio.google.com/apikey | Cota gratuita generosa; no plano grátis o Google pode usar o conteúdo para melhorar os produtos dele |
+| NVIDIA NIM | https://build.nvidia.com | Catálogo grande de modelos gratuitos para prototipar |
+| Groq | https://console.groq.com/keys | Muito rápido, teto pequeno de uso por minuto |
 
-Você precisa de **pelo menos uma** chave. Quanto mais provedores na fila, mais tempo programando sem parar.
+## Segurança — leia, é rapidinho
 
-## Segurança
+- Suas chaves ficam **só no seu computador**, em `~/.config/apis-gratis/.env`.
+  Nunca suba esse arquivo para o GitHub nem mande para ninguém.
+- O painel só funciona no seu computador (endereço `127.0.0.1`) e **nunca
+  mostra suas chaves** de volta — só confirma que estão salvas.
+- APIs gratuitas de terceiros podem ver o que você manda. **Nunca** envie
+  senhas, chaves, dados de clientes ou código privado sensível.
+  O 100milionseek, em especial, é de dono desconhecido: só estudo.
+- **Uma conta por pessoa** em cada provedor. Criar contas em massa para furar
+  limite derruba o serviço para todo mundo e pode banir suas contas.
+- Limites e ofertas gratuitas mudam sem aviso. Se um provedor sair do ar,
+  desligue ele no painel e salve — o resto da fila continua.
 
-- Suas chaves ficam só no seu computador, em `~/.config/apis-gratis/.env`. Nunca suba esse arquivo para o GitHub.
-- Provedores gratuitos de terceiros podem ver seus prompts. Não mande senhas, chaves, dados de clientes ou código privado sensível.
-- Uma conta por pessoa em cada provedor. Não crie contas em massa para furar limite — isso derruba o serviço para todo mundo e pode banir suas contas.
-- Limites e ofertas gratuitas mudam sem aviso. Se um provedor sair do ar, apague o bloco dele em `~/.config/apis-gratis/config.yaml`.
+## Deu algum problema?
 
-## Ajustando a fila
-
-Edite `~/.config/apis-gratis/config.yaml`: a ordem em `fallbacks` é a ordem da troca automática. Dá para adicionar Gemini (Google AI Studio), Cloudflare Workers AI, SambaNova e outros — qualquer API compatível com OpenAI entra como `openai/<modelo>` + `api_base`.
+- **"Motor desligado" no painel:** clique em **▶ Ligar motor**. Se não ligar,
+  confira se pelo menos um provedor está ligado **e** com chave salva.
+- **Claude Code/OpenCode não abre:** rode o instalador de novo (comando lá em
+  cima) — ele completa o que faltar sem apagar nada.
+- **Uma chave parou de funcionar:** use o botão **Testar chave** no painel;
+  a mensagem explica em português o que houve.
