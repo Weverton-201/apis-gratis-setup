@@ -7,7 +7,7 @@ Funciona assim: um "motor" no seu próprio computador recebe os pedidos do
 Claude Code/OpenCode e manda para a primeira API da fila. Se ela der erro ou
 bater o limite gratuito, o motor tenta a próxima **sozinho** — você nem percebe.
 
-**Fila padrão:** 100milionseek (DeepSeek grátis) → OpenRouter → Google Gemini → NVIDIA NIM → Groq
+**Fila padrão:** 100milionseek (DeepSeek grátis) → Kilo → OpenRouter → Google Gemini → NVIDIA NIM → Groq
 
 E o melhor: **você não precisa mexer em código**. Tudo é feito num painel
 visual, com botões.
@@ -63,6 +63,7 @@ Só isso. Se uma API bater o limite no meio do trabalho, a próxima assume.
 | Provedor | Cadastro | Observação |
 |---|---|---|
 | 100milionseek | https://100milionseek.top | Promete 100M tokens/dia, mas é um terceiro de dono desconhecido — só para estudo/projeto pessoal |
+| Kilo | https://app.kilo.ai | Modelos grátis (200 pedidos/hora); podem registrar/usar seus prompts — só estudo/projeto pessoal |
 | OpenRouter | https://openrouter.ai/keys | Modelos grátis com limite diário de pedidos |
 | Google Gemini | https://aistudio.google.com/apikey | Cota gratuita generosa; no plano grátis o Google pode usar o conteúdo para melhorar os produtos dele |
 | NVIDIA NIM | https://build.nvidia.com | Catálogo grande de modelos gratuitos para prototipar |

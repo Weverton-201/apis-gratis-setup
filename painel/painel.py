@@ -68,6 +68,20 @@ PROVEDORES = [
         "pegar_chave": "https://100milionseek.top",
     },
     {
+        "id": "kilo",
+        "nome": "Kilo (modelos grátis)",
+        "descricao": "Modelos gratuitos com limite de 200 pedidos por hora. "
+                     "Atenção: os modelos grátis podem registrar e usar o "
+                     "que você manda para melhorar o serviço — só para "
+                     "estudo e projeto pessoal, nada de código sensível.",
+        "env": "KILO_API_KEY",
+        "modelo": "kilo-auto/free",
+        "prefixo": "openai/",
+        "api_base": "https://ai-gateway.kilo.ai/api/v1",
+        "teste_base": "https://ai-gateway.kilo.ai/api/v1",
+        "pegar_chave": "https://app.kilo.ai",
+    },
+    {
         "id": "openrouter",
         "nome": "OpenRouter (modelos grátis)",
         "descricao": "Uma chave só, vários modelos gratuitos. Limite diário "
