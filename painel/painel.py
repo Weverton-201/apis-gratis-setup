@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -166,6 +167,7 @@ def estado_padrao():
             "modelo": "",
             "ligado": False,
         },
+        "pasta_projeto": str(HOME),
     }
 
 
@@ -197,6 +199,8 @@ def ler_estado():
                         estado["personalizado"][campo] = str(pers[campo])
                 if "ligado" in pers:
                     estado["personalizado"]["ligado"] = bool(pers["ligado"])
+            if salvo.get("pasta_projeto"):
+                estado["pasta_projeto"] = str(salvo["pasta_projeto"])
     return estado
 
 
@@ -205,6 +209,85 @@ def gravar_estado(estado):
     STATE_FILE.write_text(
         json.dumps(estado, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+
+
+def normalizar_pasta(texto):
+    """Expande ~ e devolve o caminho absoluto (sem exigir que exista)."""
+    texto = (texto or "").strip()
+    if not texto:
+        return HOME
+    caminho = Path(texto).expanduser()
+    if not caminho.is_absolute():
+        caminho = HOME / caminho
+    return caminho
+
+
+def pasta_projeto_atual(estado=None):
+    """Pasta escolhida no painel. Se ela não existir mais, cai para a
+    pasta pessoal e devolve um aviso amigável junto."""
+    estado = estado if estado is not None else ler_estado()
+    pasta = normalizar_pasta(estado.get("pasta_projeto") or str(HOME))
+    if pasta.is_dir():
+        return pasta, ""
+    return HOME, (f"A pasta escolhida ({pasta}) não existe mais, então "
+                  f"vou abrir na sua pasta pessoal ({HOME}). "
+                  "Escolha outra pasta no painel quando quiser.")
+
+
+def atalhos_pastas():
+    candidatos = [
+        ("🏠 Pasta pessoal", HOME),
+        ("📄 Documentos", HOME / "Documentos"),
+        ("📄 Documentos", HOME / "Documents"),
+        ("🖥️ Área de Trabalho", HOME / "Área de Trabalho"),
+        ("🖥️ Área de Trabalho", HOME / "Desktop"),
+        ("⬇️ Downloads", HOME / "Downloads"),
+        ("💻 projetos", HOME / "projetos"),
+        ("💻 Projetos", HOME / "Projetos"),
+        ("💻 workspace", HOME / "workspace"),
+        ("💻 dev", HOME / "dev"),
+        ("💻 code", HOME / "code"),
+    ]
+    vistos, atalhos = set(), []
+    for nome, caminho in candidatos:
+        if caminho.is_dir() and str(caminho) not in vistos:
+            vistos.add(str(caminho))
+            atalhos.append({"nome": nome, "caminho": str(caminho)})
+    return atalhos
+
+
+def listar_pastas(texto):
+    """Lista só os NOMES das subpastas (nunca arquivos nem conteúdo)."""
+    pasta = normalizar_pasta(texto)
+    if not pasta.exists():
+        return False, f"Não achei a pasta {pasta}. Confira o caminho e tente de novo.", None
+    if not pasta.is_dir():
+        return False, f"{pasta} não é uma pasta. Escolha uma pasta, não um arquivo.", None
+    subpastas = []
+    try:
+        for item in sorted(pasta.iterdir(), key=lambda x: x.name.lower()):
+            try:
+                if item.is_dir() and not item.name.startswith("."):
+                    subpastas.append({"nome": item.name, "caminho": str(item)})
+            except OSError:
+                continue
+    except OSError:
+        return False, f"Não consegui abrir a pasta {pasta} (sem permissão?).", None
+    pai = str(pasta.parent) if pasta.parent != pasta else None
+    return True, "", {"atual": str(pasta), "pai": pai,
+                      "pastas": subpastas, "atalhos": atalhos_pastas()}
+
+
+def salvar_pasta(texto):
+    pasta = normalizar_pasta(texto)
+    if not pasta.exists():
+        return False, f"Não achei a pasta {pasta}. Confira o caminho e tente de novo."
+    if not pasta.is_dir():
+        return False, f"{pasta} não é uma pasta. Escolha uma pasta, não um arquivo."
+    estado = ler_estado()
+    estado["pasta_projeto"] = str(pasta)
+    gravar_estado(estado)
+    return True, f"Pasta do projeto salva: {pasta}"
 
 
 def fila_ativa(estado, env):
@@ -474,15 +557,20 @@ def testar_provedor(pid, chave_digitada="", personalizado=None):
 # ---------------------------------------------------------------------------
 # Abrir Claude Code / OpenCode num terminal, já configurados
 # ---------------------------------------------------------------------------
-def comando_app(app):
-    """Comando de terminal que lê a chave-mestra do .env (sem mostrá-la)."""
+def comando_app(app, pasta=None):
+    """Comando de terminal que entra na pasta do projeto e lê a
+    chave-mestra do .env (sem mostrá-la)."""
+    if pasta is None:
+        pasta, _ = pasta_projeto_atual()
+    entrar = f"cd {shlex.quote(str(pasta))} || exit 1; "
     ler_master = (
         "export LITELLM_MASTER_KEY=\"$(grep '^LITELLM_MASTER_KEY=' "
         "\"$HOME/.config/apis-gratis/.env\" | cut -d= -f2-)\"; "
     )
     if app == "claude":
         return (
-            ler_master
+            entrar
+            + ler_master
             + "unset ANTHROPIC_API_KEY; "
             + "export ANTHROPIC_BASE_URL=http://127.0.0.1:4000; "
             + "export ANTHROPIC_AUTH_TOKEN=\"$LITELLM_MASTER_KEY\"; "
@@ -490,7 +578,7 @@ def comando_app(app):
             + "export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1; "
             + "exec claude"
         )
-    return ler_master + "exec opencode"
+    return entrar + ler_master + "exec opencode"
 
 
 def abrir_app(app):
@@ -504,24 +592,33 @@ def abrir_app(app):
         ok, msg = ligar_proxy()
         if not ok:
             return False, f"Não consegui ligar o motor antes de abrir: {msg}", None
-    comando = comando_app(app)
+    pasta, aviso = pasta_projeto_atual()
+    comando = comando_app(app, pasta)
     env = dict(os.environ)
     env["PATH"] = (str(HOME / ".local" / "bin") + os.pathsep
                    + str(HOME / ".opencode" / "bin") + os.pathsep
                    + env.get("PATH", ""))
+    pasta_txt = str(pasta)
     terminais = [
-        ("gnome-terminal", ["gnome-terminal", "--", "bash", "-lc", comando]),
-        ("konsole", ["konsole", "-e", "bash", "-lc", comando]),
-        ("xfce4-terminal", ["xfce4-terminal", "-e", f"bash -lc '{comando}'"]),
+        ("gnome-terminal", ["gnome-terminal", f"--working-directory={pasta_txt}",
+                            "--", "bash", "-lc", comando]),
+        ("konsole", ["konsole", "--workdir", pasta_txt,
+                     "-e", "bash", "-lc", comando]),
+        ("xfce4-terminal", ["xfce4-terminal", f"--working-directory={pasta_txt}",
+                            "-e", f"bash -lc {shlex.quote(comando)}"]),
         ("xterm", ["xterm", "-e", "bash", "-lc", comando]),
     ]
     for nome_term, argv in terminais:
         if shutil.which(nome_term):
             try:
-                subprocess.Popen(argv, env=env, start_new_session=True,
+                subprocess.Popen(argv, env=env, cwd=pasta_txt,
+                                 start_new_session=True,
                                  stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
-                return True, f"Abrindo o {nome} num terminal novo…", None
+                msg = f"Abrindo o {nome} em {pasta_txt}…"
+                if aviso:
+                    msg = aviso + " " + msg
+                return True, msg, None
             except OSError:
                 continue
     return False, ("Não achei um terminal para abrir automaticamente. "
@@ -583,6 +680,12 @@ PAGINA = r"""<!DOCTYPE html>
          font-size:13px; font-weight:700; }
   code.cmd { display:block; background:#020617; border:1px solid #334155; border-radius:10px;
              padding:12px; margin-top:10px; font-size:13px; overflow-x:auto; white-space:pre; }
+  .pasta-lista { max-height:300px; overflow-y:auto; border:1px solid #334155;
+                 border-radius:12px; margin-top:12px; }
+  .pasta-item { display:block; width:100%; text-align:left; background:none;
+                color:#e2e8f0; border-radius:0; padding:12px 16px; font-weight:500; }
+  .pasta-item:hover { background:#334155; }
+  .atalho { padding:8px 14px; font-size:14px; }
   .rodape { color:#64748b; font-size:14px; text-align:center; margin-top:28px; line-height:1.6; }
 </style>
 </head>
@@ -610,7 +713,25 @@ PAGINA = r"""<!DOCTYPE html>
     <h2>Programar agora</h2>
     <p class="desc">Abre o programa já configurado para usar a fila de APIs
        grátis (o motor é ligado automaticamente, se precisar).</p>
-    <div class="linha">
+    <label for="pastaInput">📁 Pasta do projeto</label>
+    <p class="desc" id="pastaTexto" style="margin-bottom:8px"></p>
+    <input type="text" id="pastaInput" placeholder="Ex.: ~/projetos/meu-projeto">
+    <div class="linha" style="margin-top:12px">
+      <button class="cinza" id="btnEscolherPasta">📂 Escolher pasta</button>
+      <button class="cinza" id="btnUsarCaminho">Usar caminho digitado</button>
+    </div>
+    <div class="msg" id="msgPasta"></div>
+    <div id="seletorPasta" style="display:none">
+      <div class="linha" id="atalhosPasta" style="margin-top:14px"></div>
+      <p class="desc" style="margin:14px 0 0">Você está em: <strong id="pastaNavegando"></strong></p>
+      <div class="linha" style="margin-top:10px">
+        <button class="cinza" id="btnSubirPasta">⬆ Subir um nível</button>
+        <button class="verde" id="btnUsarEstaPasta">✅ Usar esta pasta</button>
+        <button class="cinza" id="btnFecharSeletor">Fechar</button>
+      </div>
+      <div class="pasta-lista" id="listaPastas"></div>
+    </div>
+    <div class="linha" style="margin-top:18px">
       <button class="roxo grande" id="btnClaude">Abrir Claude Code</button>
       <button class="azul grande" id="btnOpenCode">Abrir OpenCode</button>
     </div>
@@ -658,6 +779,57 @@ function mostrar(id, texto, ok) {
   el.className = "msg " + (ok === true ? "ok" : ok === false ? "erro" : "");
 }
 
+function esc(t) {
+  return String(t ?? "").replace(/[&<>"']/g,
+    c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+let pastaNavegando = "", pastaPai = null;
+
+function mostrarPastaAtual(caminho, aviso) {
+  $("pastaTexto").textContent = "O Claude Code vai abrir em: " + caminho +
+    (aviso ? " — " + aviso : "");
+  if (document.activeElement !== $("pastaInput")) $("pastaInput").value = caminho;
+}
+
+async function salvarPasta(caminho) {
+  const r = await api("/api/pasta", {caminho});
+  mostrar("msgPasta", r.mensagem, r.ok);
+  if (r.ok) {
+    $("seletorPasta").style.display = "none";
+    const s = await api("/api/status");
+    mostrarPastaAtual(s.pasta_projeto, s.pasta_aviso);
+  }
+  return r;
+}
+
+async function listarPastas(caminho) {
+  const r = await api("/api/pastas", {caminho});
+  if (!r.ok) { mostrar("msgPasta", r.mensagem, false); return; }
+  mostrar("msgPasta", "");
+  pastaNavegando = r.atual; pastaPai = r.pai;
+  $("pastaNavegando").textContent = r.atual;
+  $("btnSubirPasta").disabled = !r.pai;
+  const at = $("atalhosPasta"); at.innerHTML = "";
+  (r.atalhos || []).forEach(a => {
+    const b = document.createElement("button");
+    b.className = "cinza atalho"; b.textContent = a.nome;
+    b.onclick = () => listarPastas(a.caminho);
+    at.appendChild(b);
+  });
+  const lista = $("listaPastas"); lista.innerHTML = "";
+  if (!r.pastas.length) {
+    lista.innerHTML = '<p class="desc" style="padding:12px 16px;margin:0">' +
+      "Nenhuma subpasta aqui. Se esta é a pasta do projeto, clique em " +
+      "<strong>Usar esta pasta</strong>.</p>";
+  }
+  r.pastas.forEach(p => {
+    const b = document.createElement("button");
+    b.className = "pasta-item"; b.textContent = "📁 " + p.nome;
+    b.onclick = () => listarPastas(p.caminho);
+    lista.appendChild(b);
+  });
+}
+
 async function atualizarStatus() {
   try {
     const s = await api("/api/status");
@@ -665,6 +837,7 @@ async function atualizarStatus() {
     $("statusTexto").textContent = s.proxy ? "Motor ligado ✓" : "Motor desligado";
     $("btnLigar").disabled = s.proxy;
     $("btnDesligar").disabled = !s.proxy;
+    if (s.pasta_projeto) mostrarPastaAtual(s.pasta_projeto, s.pasta_aviso);
     return s;
   } catch (e) {
     $("statusTexto").textContent = "Não consegui falar com o painel";
@@ -795,6 +968,15 @@ $("btnSalvar").onclick = async () => {
   btn.disabled = false; btn.textContent = "💾 Salvar tudo";
 };
 
+$("btnEscolherPasta").onclick = async () => {
+  $("seletorPasta").style.display = "block";
+  await listarPastas($("pastaInput").value.trim() || "~");
+};
+$("btnUsarCaminho").onclick = () => salvarPasta($("pastaInput").value.trim());
+$("btnSubirPasta").onclick = () => { if (pastaPai) listarPastas(pastaPai); };
+$("btnUsarEstaPasta").onclick = () => salvarPasta(pastaNavegando);
+$("btnFecharSeletor").onclick = () => { $("seletorPasta").style.display = "none"; };
+
 carregar();
 setInterval(atualizarStatus, 5000);
 </script>
@@ -837,7 +1019,11 @@ def dados_para_pagina():
                 "chave_final": chave.strip()[-4:] if chave.strip() else "",
                 "pegar_chave": prov["pegar_chave"],
             })
-    return {"proxy": proxy_responde(), "provedores": provedores}
+    pasta, aviso = pasta_projeto_atual(estado)
+    return {"proxy": proxy_responde(), "provedores": provedores,
+            "pasta_projeto": str(pasta),
+            "pasta_salva": estado.get("pasta_projeto", str(HOME)),
+            "pasta_aviso": aviso}
 
 
 def salvar(dados):
@@ -938,6 +1124,15 @@ class Painel(BaseHTTPRequestHandler):
         try:
             if self.path == "/api/salvar":
                 ok, msg = salvar(dados)
+                self.responder_json({"ok": ok, "mensagem": msg})
+            elif self.path == "/api/pastas":
+                ok, msg, dados_pastas = listar_pastas(dados.get("caminho", ""))
+                resposta = {"ok": ok, "mensagem": msg}
+                if dados_pastas:
+                    resposta.update(dados_pastas)
+                self.responder_json(resposta)
+            elif self.path == "/api/pasta":
+                ok, msg = salvar_pasta(dados.get("caminho", ""))
                 self.responder_json({"ok": ok, "mensagem": msg})
             elif self.path == "/api/proxy":
                 if dados.get("acao") == "ligar":

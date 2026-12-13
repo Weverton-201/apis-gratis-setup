@@ -38,8 +38,14 @@ tiver) e já abre o painel no navegador no final.
      principal; os outros são reservas.
    - Botão **Testar chave** confere na hora se a chave funciona.
    - Achou outra API gratuita? Adicione no cartão **"Outro provedor"**.
-3. **Programe:** clique em **Abrir Claude Code** ou **Abrir OpenCode**.
-   O motor liga sozinho e o programa abre já configurado.
+3. **Escolha a pasta do projeto:** no cartão *"Programar agora"*, clique em
+   **📂 Escolher pasta** e navegue até a pasta do seu projeto (ou cole o
+   caminho no campo e clique em **Usar caminho digitado**). O painel mostra
+   *"O Claude Code vai abrir em: ..."*. A escolha fica salva para as próximas
+   vezes — atualizar o programa não apaga essa escolha.
+4. **Programe:** clique em **Abrir Claude Code** ou **Abrir OpenCode**.
+   O motor liga sozinho e o programa abre já configurado, **dentro da pasta
+   que você escolheu** — sem precisar navegar pelo terminal.
 
 Só isso. Se uma API bater o limite no meio do trabalho, a próxima assume.
 
