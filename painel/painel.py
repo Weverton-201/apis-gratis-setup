@@ -241,7 +241,69 @@ def gerar_configs(estado=None, env=None):
     OPENCODE_JSON.write_text(
         json.dumps(opencode, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8")
+    gravar_config_opencode_v2()
     return fila
+
+
+def gravar_config_opencode_v2():
+    """OpenCode 2 ignora OPENCODE_CONFIG e o formato antigo ("provider").
+
+    Ele lê ~/.config/opencode/opencode.json no formato novo
+    ("providers" + "package" + "settings"). Aqui só adicionamos o
+    provedor da fila e o modelo padrão, preservando o resto da
+    configuração dele, com backup do arquivo original na primeira vez.
+    A chave continua fora do arquivo: vai pela variável de ambiente
+    LITELLM_MASTER_KEY, que o botão de abrir exporta antes de lançar
+    o OpenCode com --standalone (servidor próprio enxerga a variável).
+    """
+    destino = HOME / ".config" / "opencode" / "opencode.json"
+    atual = {}
+    if destino.is_file():
+        try:
+            dados = json.loads(destino.read_text(encoding="utf-8"))
+            if isinstance(dados, dict):
+                atual = dados
+        except (OSError, ValueError):
+            atual = {}
+    novo = dict(atual)
+    novo.setdefault("$schema", "https://opencode.ai/config.json")
+    novo["model"] = "litellm/coder"
+    # Remove uma eventual entrada antiga da fila no formato V1 para não
+    # misturar formatos no mesmo provedor.
+    if isinstance(novo.get("provider"), dict):
+        prov_v1 = dict(novo["provider"])
+        prov_v1.pop("litellm", None)
+        if prov_v1:
+            novo["provider"] = prov_v1
+        else:
+            novo.pop("provider", None)
+    provedores = novo.get("providers")
+    provedores = dict(provedores) if isinstance(provedores, dict) else {}
+    provedores["litellm"] = {
+        "name": "APIs Grátis (fila automática)",
+        "env": ["LITELLM_MASTER_KEY"],
+        "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {"baseURL": f"http://127.0.0.1:{PROXY_PORT}/v1"},
+        "models": {
+            "coder": {
+                "name": "Coder (fila automática de APIs)",
+                "limit": {"context": 198000, "output": 64000},
+            }
+        },
+    }
+    novo["providers"] = provedores
+    texto = json.dumps(novo, ensure_ascii=False, indent=2) + "\n"
+    try:
+        if destino.is_file() and destino.read_text(encoding="utf-8") == texto:
+            return
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        backup = destino.with_name("opencode.json.antes-apis-gratis")
+        if destino.is_file() and not backup.exists():
+            backup.write_text(destino.read_text(encoding="utf-8"),
+                              encoding="utf-8")
+        destino.write_text(texto, encoding="utf-8")
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
