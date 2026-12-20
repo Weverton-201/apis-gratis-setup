@@ -457,7 +457,11 @@ def testar(endereco, modelo, chave):
         limpar_endereco(endereco) + "/chat/completions",
         data=corpo,
         headers={"Content-Type": "application/json",
-                 "Authorization": f"Bearer {chave}"},
+                 "Authorization": f"Bearer {chave}",
+                 # Sem isto, proteções anti-robô (ex.: a da Groq) bloqueiam
+                 # o teste com 403 mesmo com a chave válida.
+                 "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
+                               "APIsGratis/1.0"},
         method="POST")
     try:
         with urllib.request.urlopen(req, timeout=TESTE_TIMEOUT) as resp:
@@ -469,9 +473,14 @@ def testar(endereco, modelo, chave):
             detalhe = e.read().decode("utf-8", "ignore")[:200]
         except OSError:
             pass
-        if e.code in (401, 403):
+        if e.code == 401:
             return False, ("A chave foi recusada. Confira se copiou a chave "
                            "inteira, sem espaços.")
+        if e.code == 403:
+            return False, ("O provedor bloqueou a chamada de teste (403), "
+                           "sem dizer que a chave é inválida. Pode ser "
+                           "proteção anti-robô ou falta de permissão dessa "
+                           "chave para esse modelo.")
         if e.code == 404:
             return False, ("Não achei esse modelo nesse endereço. Confira o "
                            "nome do modelo e o endereço da API.")
