@@ -467,7 +467,16 @@ def comando_opencode(pasta):
         "export OPENCODE_CONFIG=\"$HOME/.config/apis-gratis/opencode.json\"; "
         "unset OPENCODE_CONFIG_CONTENT; "
         "export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:$PATH\"; "
-        "exec opencode --model litellm/coder"
+        # O modelo já vem do opencode.json gerado pelo painel; a versão
+        # atual do OpenCode não aceita mais a opção --model. O
+        # --standalone usa servidor próprio, sem depender do serviço em
+        # segundo plano. Se fechar com erro, o terminal fica aberto
+        # mostrando a mensagem em vez de sumir sem explicação.
+        "opencode --standalone; codigo=$?; "
+        "if [ $codigo -ne 0 ]; then echo; "
+        "echo \"O OpenCode fechou com erro (codigo $codigo).\"; "
+        "echo \"Tire uma foto desta tela e mande para o Muse.\"; "
+        "read -r -p \"Aperte Enter para fechar...\" _; fi"
     )
 
 
