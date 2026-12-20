@@ -1,1 +1,23 @@
-{"$schema":"https://opencode.ai/config.json","model":"litellm/coder","provider":{"litellm":{"models":{"coder":{"limit":{"context":198000,"output":64000},"name":"Coder (fila automática de APIs grátis)"}},"name":"LiteLLM (APIs grátis com fallback)","npm":"@ai-sdk/openai-compatible","options":{"apiKey":"{env:LITELLM_MASTER_KEY}","baseURL":"http://127.0.0.1:4000/v1"}}}}
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "litellm/coder",
+  "provider": {
+    "litellm": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "APIs Grátis (fila automática)",
+      "options": {
+        "baseURL": "http://127.0.0.1:4000/v1",
+        "apiKey": "{env:LITELLM_MASTER_KEY}"
+      },
+      "models": {
+        "coder": {
+          "name": "Coder (fila automática de APIs)",
+          "limit": {
+            "context": 198000,
+            "output": 64000
+          }
+        }
+      }
+    }
+  }
+}

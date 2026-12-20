@@ -1,96 +1,66 @@
-# APIs Grátis 🚀
+# APIs Grátis
 
-Programe o dia todo com **APIs gratuitas**, no **Claude Code** e no **OpenCode**,
-sem ficar parado quando uma API bate o limite.
+Um painel simples no seu Ubuntu para programar no **OpenCode** usando as
+APIs que você cadastrar, em fila automática: se uma API bater o limite,
+der erro ou demorar demais, a próxima da fila assume sozinha.
 
-Funciona assim: um "motor" no seu próprio computador recebe os pedidos do
-Claude Code/OpenCode e manda para a primeira API da fila. Se ela der erro ou
-bater o limite gratuito, o motor tenta a próxima **sozinho** — você nem percebe.
+**Nenhum provedor vem cadastrado.** Você registra suas próprias chaves
+manualmente, direto no painel.
 
-**Fila padrão:** 100milionseek (DeepSeek grátis) → Kilo → OpenRouter → Google Gemini → NVIDIA NIM → Groq
-
-E o melhor: **você não precisa mexer em código**. Tudo é feito num painel
-visual, com botões.
-
-## Instalar (ou atualizar) — 1 comando
-
-Abra o terminal do Ubuntu, cole isto e aperte Enter:
+## Instalar ou atualizar
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Weverton-201/apis-gratis-setup/main/install.sh)
 ```
 
-Ele instala o painel, o motor, o Claude Code e o OpenCode (o que ainda não
-tiver) e já abre o painel no navegador no final.
+Rodar de novo atualiza o painel (ele reinicia sozinho com a versão nova)
+sem apagar suas chaves, sua fila nem sua pasta escolhida.
 
-> Já tinha instalado antes? Rode o mesmo comando: ele **atualiza tudo sem
-> apagar suas chaves** nem as suas escolhas do painel.
+## Como usar
 
-## Usar — 3 passos
+1. Abra o painel: menu de aplicativos do Ubuntu → **APIs Grátis**
+   (ou rode o comando `apis-gratis`). Ele abre no navegador, em
+   `http://127.0.0.1:4001` — só no seu computador.
+2. Clique em **+ Adicionar provedor** e cadastre cada API sua:
+   - **Nome**: um apelido para você reconhecer (ex.: `OpenRouter`).
+   - **Endereço da API**: o endereço compatível com OpenAI do provedor
+     (ex.: `https://openrouter.ai/api/v1`).
+   - **Modelo**: o nome do modelo nesse provedor (ex.: `openrouter/free`).
+   - **Chave**: a sua chave dessa API. **Cole só no painel, nunca em
+     chat ou mensagem** — chave é como senha.
+3. Ordene a fila com as setinhas **↑ ↓**: a primeira é a principal.
+   Só entram na fila os provedores **ligados** e com chave salva.
+4. Clique em **Testar** em cada provedor. O teste faz uma chamada de
+   verdade e diz o que aconteceu: funcionou, chave recusada, modelo não
+   achado, limite atingido ou modelo demorando demais (pode levar até
+   2 minutos em modelos gratuitos lentos).
+5. Escolha a **pasta do projeto** clicando nas pastas (botão
+   **📂 Escolher pasta**) e clique em **✅ Usar esta pasta**.
+6. Clique em **▶ Abrir OpenCode**. O motor liga sozinho se precisar e o
+   OpenCode abre num terminal, dentro da pasta do projeto, já usando a
+   sua fila.
 
-1. **Abra o programa:** menu de aplicativos do Ubuntu → **APIs Grátis**
-   (ou rode o comando `apis-gratis` no terminal).
-2. **Cole suas chaves:** cada provedor tem um link *"pegar chave grátis"*.
-   Crie a conta, copie a chave, cole no campo, ligue o provedor e clique em
-   **💾 Salvar tudo**. Você precisa de **pelo menos uma** chave — quanto mais
-   provedores na fila, mais tempo programando sem parar.
-   - Quer mudar a prioridade? Use as setas **↑ ↓** — o **1º da fila** é o
-     principal; os outros são reservas.
-   - Botão **Testar chave** confere se a chave funciona. Modelos
-     gratuitos podem demorar para responder (o Kilo, até 2 minutos no
-     teste); se der "demorou demais", não é sua internet — tente de novo
-     ou deixe esse provedor mais para baixo na fila.
-   - Achou outra API gratuita? Adicione no cartão **"Outro provedor"**.
-3. **Escolha a pasta do projeto:** no cartão *"Programar agora"*, clique em
-   **📂 Escolher pasta** e navegue até a pasta do seu projeto (ou cole o
-   caminho no campo e clique em **Usar caminho digitado**). O painel mostra
-   *"O Claude Code vai abrir em: ..."*. A escolha fica salva para as próximas
-   vezes — atualizar o programa não apaga essa escolha.
-4. **Programe:** clique em **Abrir Claude Code** ou **Abrir OpenCode**.
-   O motor liga sozinho e o programa abre já configurado, **dentro da pasta
-   que você escolheu** — sem precisar navegar pelo terminal.
+Salvar qualquer mudança (provedor, ordem, ligar/desligar) já vale na
+hora: se o motor estiver ligado, ele reinicia sozinho com a fila nova.
 
-Só isso. Se uma API bater o limite no meio do trabalho, a próxima assume.
+## Onde ficam as coisas
 
-## Comandos (se preferir o terminal)
+Tudo em `~/.config/apis-gratis/`:
 
-| Comando | O que faz |
-|---|---|
-| `apis-gratis` | Abre o painel visual |
-| `apis-gratis-claude` | Abre o Claude Code usando a fila de APIs grátis |
-| `apis-gratis-start` | Liga só o motor, neste terminal (Ctrl+C desliga) |
-| `opencode` | OpenCode já configurado (com o motor ligado) |
+- `.env` — suas chaves (só você lê esse arquivo). O painel nunca mostra
+  a chave de volta, só “chave salva” e os 4 últimos caracteres.
+- `painel-v2.json` — seus provedores (sem as chaves), a ordem e a pasta.
+- `config.yaml` e `opencode.json` — gerados pelo painel, não precisa editar.
+- Os arquivos da versão antiga do painel não são apagados na atualização.
 
-## Onde pegar as chaves (grátis)
+## Problemas comuns
 
-| Provedor | Cadastro | Observação |
-|---|---|---|
-| 100milionseek | https://100milionseek.top | Promete 100M tokens/dia, mas é um terceiro de dono desconhecido — só para estudo/projeto pessoal |
-| Kilo | https://app.kilo.ai | Modelos grátis (200 pedidos/hora); podem registrar/usar seus prompts — só estudo/projeto pessoal |
-| OpenRouter | https://openrouter.ai/keys | Modelos grátis com limite diário de pedidos |
-| Google Gemini | https://aistudio.google.com/apikey | Cota gratuita generosa; no plano grátis o Google pode usar o conteúdo para melhorar os produtos dele |
-| NVIDIA NIM | https://build.nvidia.com | Catálogo grande de modelos gratuitos para prototipar |
-| Groq | https://console.groq.com/keys | Muito rápido, teto pequeno de uso por minuto |
-
-## Segurança — leia, é rapidinho
-
-- Suas chaves ficam **só no seu computador**, em `~/.config/apis-gratis/.env`.
-  Nunca suba esse arquivo para o GitHub nem mande para ninguém.
-- O painel só funciona no seu computador (endereço `127.0.0.1`) e **nunca
-  mostra suas chaves** de volta — só confirma que estão salvas.
-- APIs gratuitas de terceiros podem ver o que você manda. **Nunca** envie
-  senhas, chaves, dados de clientes ou código privado sensível.
-  O 100milionseek, em especial, é de dono desconhecido: só estudo.
-- **Uma conta por pessoa** em cada provedor. Criar contas em massa para furar
-  limite derruba o serviço para todo mundo e pode banir suas contas.
-- Limites e ofertas gratuitas mudam sem aviso. Se um provedor sair do ar,
-  desligue ele no painel e salve — o resto da fila continua.
-
-## Deu algum problema?
-
-- **"Motor desligado" no painel:** clique em **▶ Ligar motor**. Se não ligar,
-  confira se pelo menos um provedor está ligado **e** com chave salva.
-- **Claude Code/OpenCode não abre:** rode o instalador de novo (comando lá em
-  cima) — ele completa o que faltar sem apagar nada.
-- **Uma chave parou de funcionar:** use o botão **Testar chave** no painel;
-  a mensagem explica em português o que houve.
+- **O painel não abriu / abriu o antigo**: rode o comando de instalação
+  de novo; ele reinicia o painel com a versão nova.
+- **“O modelo demorou demais” no teste**: o provedor está lento ou
+  lotado. Tente de novo mais tarde ou deixe ele mais para baixo na fila.
+  Na fila, cada provedor tem no máximo 60 segundos antes de passar ao
+  próximo, então um provedor travado não trava seu trabalho.
+- **“Limite atingido”**: a cota gratuita desse provedor acabou por
+  agora. A fila passa para o próximo sozinha; cadastre mais provedores
+  para durar mais tempo programando.

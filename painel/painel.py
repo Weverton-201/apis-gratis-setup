@@ -1,34 +1,34 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-APIs Grátis — painel de controle (interface gráfica local).
+APIs Grátis — painel local (versão nova, só OpenCode).
 
-Um programinha simples, em português, para configurar as APIs gratuitas
-sem mexer em código: colar as chaves, ligar/desligar cada provedor,
-mudar a ordem da fila, testar, ligar o motor (proxy LiteLLM) e abrir
-o Claude Code ou o OpenCode já configurados.
+Página local, em português simples, para cadastrar manualmente os
+provedores de API que você quiser (nome, endereço, modelo e chave),
+ordenar a fila, testar cada um, ligar o motor (LiteLLM) e abrir o
+OpenCode na pasta do projeto já usando a fila.
 
-- Só biblioteca padrão do Python (sem instalar nada).
-- Escuta SOMENTE em 127.0.0.1:4001 (ninguém de fora acessa).
+- Nenhum provedor vem cadastrado: a lista começa vazia.
+- Só biblioteca padrão do Python; roda só em 127.0.0.1.
 - As chaves ficam em ~/.config/apis-gratis/.env (permissão 600) e
-  NUNCA são devolvidas para a página (só "chave salva ✓ …1234").
-- As escolhas do painel ficam em ~/.config/apis-gratis/painel.json.
-- Ao salvar, o arquivo ~/.config/apis-gratis/config.yaml é gerado
-  automaticamente a partir das escolhas.
+  nunca voltam para a página (só aparece "chave salva" + 4 finais).
+- O estado (provedores sem chave, ordem, pasta) fica em
+  ~/.config/apis-gratis/painel-v2.json. Os arquivos da versão antiga
+  (painel.json e as chaves antigas do .env) não são apagados.
 """
-
-import argparse
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
 import signal
 import socket
 import subprocess
-import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,366 +36,170 @@ from pathlib import Path
 HOME = Path.home()
 CONFIG_DIR = HOME / ".config" / "apis-gratis"
 ENV_FILE = CONFIG_DIR / ".env"
+ESTADO_FILE = CONFIG_DIR / "painel-v2.json"
 CONFIG_YAML = CONFIG_DIR / "config.yaml"
-STATE_FILE = CONFIG_DIR / "painel.json"
+OPENCODE_JSON = CONFIG_DIR / "opencode.json"
 PID_FILE = CONFIG_DIR / "proxy.pid"
 LOG_FILE = CONFIG_DIR / "proxy.log"
-PROXY_PORT = 4000
-PAINEL_PORT = 4001
+PAINEL_PORT = int(os.environ.get("PAINEL_PORT", "4001"))
+PROXY_PORT = int(os.environ.get("PROXY_PORT", "4000"))
+TESTE_TIMEOUT = int(os.environ.get("PAINEL_TESTE_TIMEOUT", "120"))
+FILA_TIMEOUT = 60  # segundos por provedor na fila antes de passar ao próximo
 
-# ---------------------------------------------------------------------------
-# Provedores conhecidos
-#   id          -> identificador interno
-#   nome        -> nome amigável mostrado no painel
-#   descricao   -> explicação curta, sem jargão
-#   env         -> nome da variável da chave no .env
-#   modelo      -> modelo padrão (editável no painel)
-#   prefixo     -> prefixo que o LiteLLM usa antes do modelo
-#   api_base    -> endereço da API (só quando o LiteLLM precisa saber)
-#   teste_base  -> endereço compatível com OpenAI para o botão "Testar"
-#   pegar_chave -> página para criar a chave grátis
-#   teste_timeout (opcional) -> segundos que o botão "Testar" espera
-#   fila_timeout  (opcional) -> segundos que a fila espera esse provedor
-#                               antes de passar para o próximo
-# ---------------------------------------------------------------------------
-PROVEDORES = [
-    {
-        "id": "hms",
-        "nome": "100milionseek (DeepSeek grátis)",
-        "descricao": "Promete muitos tokens por dia. É um site de terceiro, "
-                     "de dono desconhecido: use só para estudo e projeto pessoal.",
-        "env": "HMS_API_KEY",
-        "modelo": "deepseek-v4.1-flash-free",
-        "prefixo": "openai/",
-        "api_base": "https://100milionseek.top/v1",
-        "teste_base": "https://100milionseek.top/v1",
-        "pegar_chave": "https://100milionseek.top",
-    },
-    {
-        "id": "kilo",
-        "nome": "Kilo (modelos grátis)",
-        "descricao": "Modelos gratuitos com limite de 200 pedidos por hora. "
-                     "Atenção: os modelos grátis podem registrar e usar o "
-                     "que você manda para melhorar o serviço — só para "
-                     "estudo e projeto pessoal, nada de código sensível. "
-                     "Pode demorar para responder: deixe mais para baixo "
-                     "na fila.",
-        "env": "KILO_API_KEY",
-        "modelo": "kilo-auto/free",
-        "prefixo": "openai/",
-        "api_base": "https://ai-gateway.kilo.ai/api/v1",
-        "teste_base": "https://ai-gateway.kilo.ai/api/v1",
-        "pegar_chave": "https://app.kilo.ai",
-        # O modelo grátis do Kilo às vezes demora muito para responder:
-        # o teste espera até 2 min, mas na fila ele só segura 60s antes
-        # de passar para o próximo provedor.
-        "teste_timeout": 120,
-        "fila_timeout": 60,
-    },
-    {
-        "id": "openrouter",
-        "nome": "OpenRouter (modelos grátis)",
-        "descricao": "Uma chave só, vários modelos gratuitos. Limite diário "
-                     "de pedidos; quando acabar, a fila passa para o próximo.",
-        "env": "OPENROUTER_API_KEY",
-        "modelo": "openrouter/free",
-        "prefixo": "openrouter/",
-        "api_base": None,
-        "teste_base": "https://openrouter.ai/api/v1",
-        "pegar_chave": "https://openrouter.ai/keys",
-    },
-    {
-        "id": "gemini",
-        "nome": "Google Gemini",
-        "descricao": "Modelos Flash do Google com cota gratuita generosa. "
-                     "No plano grátis, o Google pode usar o conteúdo para "
-                     "melhorar os produtos dele.",
-        "env": "GEMINI_API_KEY",
-        "modelo": "gemini-2.5-flash",
-        "prefixo": "gemini/",
-        "api_base": None,
-        "teste_base": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "pegar_chave": "https://aistudio.google.com/apikey",
-    },
-    {
-        "id": "nvidia",
-        "nome": "NVIDIA NIM",
-        "descricao": "Catálogo grande de modelos gratuitos para testar e "
-                     "prototipar.",
-        "env": "NVIDIA_API_KEY",
-        "modelo": "z-ai/glm-5.2",
-        "prefixo": "nvidia_nim/",
-        "api_base": None,
-        "teste_base": "https://integrate.api.nvidia.com/v1",
-        "pegar_chave": "https://build.nvidia.com",
-    },
-    {
-        "id": "groq",
-        "nome": "Groq",
-        "descricao": "Muito rápido, mas com teto pequeno de uso por minuto. "
-                     "Bom como reserva para tarefas curtas.",
-        "env": "GROQ_API_KEY",
-        "modelo": "openai/gpt-oss-120b",
-        "prefixo": "groq/",
-        "api_base": None,
-        "teste_base": "https://api.groq.com/openai/v1",
-        "pegar_chave": "https://console.groq.com/keys",
-    },
-]
-POR_ID = {p["id"]: p for p in PROVEDORES}
-CUSTOM_ID = "personalizado"
-CUSTOM_ENV = "CUSTOM_API_KEY"
-ORDEM_PADRAO = [p["id"] for p in PROVEDORES] + [CUSTOM_ID]
+TRAVA = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
-# Arquivos de configuração (.env, painel.json, config.yaml)
+# Arquivos: .env (chaves) e estado (sem chaves)
 # ---------------------------------------------------------------------------
 def ler_env():
-    """Lê ~/.config/apis-gratis/.env e devolve um dicionário."""
-    valores = {}
-    if ENV_FILE.exists():
-        for linha in ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+    env = {}
+    try:
+        for linha in ENV_FILE.read_text(encoding="utf-8").splitlines():
             linha = linha.strip()
-            if not linha or linha.startswith("#") or "=" not in linha:
-                continue
-            chave, valor = linha.split("=", 1)
-            valores[chave.strip()] = valor.strip().strip('"').strip("'")
-    return valores
+            if linha and not linha.startswith("#") and "=" in linha:
+                nome, valor = linha.split("=", 1)
+                env[nome.strip()] = valor.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return env
 
 
-def gravar_env(valores):
+def gravar_env(atualizacoes, remover=()):
+    """Atualiza variáveis no .env preservando as outras linhas (inclusive
+    chaves da versão antiga, que ficam como backup). Permissão 600."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    linhas = [
-        "# Chaves das APIs gratuitas — gerado pelo painel APIs Grátis.",
-        "# NUNCA suba este arquivo para o GitHub nem mande para ninguém.",
-    ]
-    ordem = [p["env"] for p in PROVEDORES] + [CUSTOM_ENV, "LITELLM_MASTER_KEY"]
-    for chave in ordem:
-        linhas.append(f"{chave}={valores.get(chave, '')}")
-    for chave, valor in valores.items():
-        if chave not in ordem:
-            linhas.append(f"{chave}={valor}")
-    ENV_FILE.write_text("\n".join(linhas) + "\n", encoding="utf-8")
+    linhas = []
+    try:
+        linhas = ENV_FILE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        pass
+    restantes = dict(atualizacoes)
+    saida = []
+    for linha in linhas:
+        nome = linha.split("=", 1)[0].strip() if "=" in linha else ""
+        if nome in remover:
+            continue
+        if nome in restantes:
+            saida.append(f"{nome}={restantes.pop(nome)}")
+        else:
+            saida.append(linha)
+    for nome, valor in restantes.items():
+        saida.append(f"{nome}={valor}")
+    tmp = ENV_FILE.with_suffix(".env.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as arq:
+        arq.write("\n".join(saida) + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(ENV_FILE)
     os.chmod(ENV_FILE, 0o600)
 
 
+def garantir_master_key():
+    env = ler_env()
+    if not env.get("LITELLM_MASTER_KEY"):
+        gravar_env({"LITELLM_MASTER_KEY": "sk-local-" + secrets.token_hex(16)})
+        env = ler_env()
+    return env.get("LITELLM_MASTER_KEY", "")
+
+
 def estado_padrao():
-    return {
-        "ordem": list(ORDEM_PADRAO),
-        "provedores": {
-            p["id"]: {"ligado": True, "modelo": p["modelo"]} for p in PROVEDORES
-        },
-        "personalizado": {
-            "nome": "",
-            "endereco": "",
-            "modelo": "",
-            "ligado": False,
-        },
-        "pasta_projeto": str(HOME),
-    }
+    return {"provedores": [], "pasta_projeto": ""}
 
 
 def ler_estado():
-    """Lê o painel.json; na primeira vez, cria o padrão (as chaves que já
-    existirem no .env são aproveitadas automaticamente)."""
-    estado = estado_padrao()
-    if STATE_FILE.exists():
-        try:
-            salvo = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            salvo = {}
-        if isinstance(salvo, dict):
-            ordem = [i for i in salvo.get("ordem", []) if i in ORDEM_PADRAO]
-            for i in ORDEM_PADRAO:
-                if i not in ordem:
-                    ordem.append(i)
-            estado["ordem"] = ordem
-            for pid, dados in (salvo.get("provedores") or {}).items():
-                if pid in estado["provedores"] and isinstance(dados, dict):
-                    if "ligado" in dados:
-                        estado["provedores"][pid]["ligado"] = bool(dados["ligado"])
-                    if dados.get("modelo"):
-                        estado["provedores"][pid]["modelo"] = str(dados["modelo"])
-            pers = salvo.get("personalizado")
-            if isinstance(pers, dict):
-                for campo in ("nome", "endereco", "modelo"):
-                    if pers.get(campo):
-                        estado["personalizado"][campo] = str(pers[campo])
-                if "ligado" in pers:
-                    estado["personalizado"]["ligado"] = bool(pers["ligado"])
-            if salvo.get("pasta_projeto"):
-                estado["pasta_projeto"] = str(salvo["pasta_projeto"])
-    return estado
+    try:
+        dados = json.loads(ESTADO_FILE.read_text(encoding="utf-8"))
+        if isinstance(dados, dict) and isinstance(dados.get("provedores"), list):
+            dados.setdefault("pasta_projeto", "")
+            return dados
+    except (OSError, ValueError):
+        pass
+    return estado_padrao()
 
 
 def gravar_estado(estado):
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(
-        json.dumps(estado, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    tmp = ESTADO_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(estado, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    tmp.replace(ESTADO_FILE)
 
 
-def normalizar_pasta(texto):
-    """Expande ~ e devolve o caminho absoluto (sem exigir que exista)."""
-    texto = (texto or "").strip()
-    if not texto:
-        return HOME
-    caminho = Path(texto).expanduser()
-    if not caminho.is_absolute():
-        caminho = HOME / caminho
-    return caminho
+def var_da_chave(pid):
+    return f"PROV_{pid.upper()}_API_KEY"
 
 
-def pasta_projeto_atual(estado=None):
-    """Pasta escolhida no painel. Se ela não existir mais, cai para a
-    pasta pessoal e devolve um aviso amigável junto."""
-    estado = estado if estado is not None else ler_estado()
-    pasta = normalizar_pasta(estado.get("pasta_projeto") or str(HOME))
-    if pasta.is_dir():
-        return pasta, ""
-    return HOME, (f"A pasta escolhida ({pasta}) não existe mais, então "
-                  f"vou abrir na sua pasta pessoal ({HOME}). "
-                  "Escolha outra pasta no painel quando quiser.")
+def limpar_endereco(endereco):
+    endereco = (endereco or "").strip().rstrip("/")
+    if endereco.endswith("/chat/completions"):
+        endereco = endereco[: -len("/chat/completions")].rstrip("/")
+    return endereco
 
 
-def atalhos_pastas():
-    candidatos = [
-        ("🏠 Pasta pessoal", HOME),
-        ("📄 Documentos", HOME / "Documentos"),
-        ("📄 Documentos", HOME / "Documents"),
-        ("🖥️ Área de Trabalho", HOME / "Área de Trabalho"),
-        ("🖥️ Área de Trabalho", HOME / "Desktop"),
-        ("⬇️ Downloads", HOME / "Downloads"),
-        ("💻 projetos", HOME / "projetos"),
-        ("💻 Projetos", HOME / "Projetos"),
-        ("💻 workspace", HOME / "workspace"),
-        ("💻 dev", HOME / "dev"),
-        ("💻 code", HOME / "code"),
-    ]
-    vistos, atalhos = set(), []
-    for nome, caminho in candidatos:
-        if caminho.is_dir() and str(caminho) not in vistos:
-            vistos.add(str(caminho))
-            atalhos.append({"nome": nome, "caminho": str(caminho)})
-    return atalhos
-
-
-def listar_pastas(texto):
-    """Lista só os NOMES das subpastas (nunca arquivos nem conteúdo)."""
-    pasta = normalizar_pasta(texto)
-    if not pasta.exists():
-        return False, f"Não achei a pasta {pasta}. Confira o caminho e tente de novo.", None
-    if not pasta.is_dir():
-        return False, f"{pasta} não é uma pasta. Escolha uma pasta, não um arquivo.", None
-    subpastas = []
-    try:
-        for item in sorted(pasta.iterdir(), key=lambda x: x.name.lower()):
-            try:
-                if item.is_dir() and not item.name.startswith("."):
-                    subpastas.append({"nome": item.name, "caminho": str(item)})
-            except OSError:
-                continue
-    except OSError:
-        return False, f"Não consegui abrir a pasta {pasta} (sem permissão?).", None
-    pai = str(pasta.parent) if pasta.parent != pasta else None
-    return True, "", {"atual": str(pasta), "pai": pai,
-                      "pastas": subpastas, "atalhos": atalhos_pastas()}
-
-
-def salvar_pasta(texto):
-    pasta = normalizar_pasta(texto)
-    if not pasta.exists():
-        return False, f"Não achei a pasta {pasta}. Confira o caminho e tente de novo."
-    if not pasta.is_dir():
-        return False, f"{pasta} não é uma pasta. Escolha uma pasta, não um arquivo."
-    estado = ler_estado()
-    estado["pasta_projeto"] = str(pasta)
-    gravar_estado(estado)
-    return True, f"Pasta do projeto salva: {pasta}"
+def validar_provedor(dados):
+    nome = (dados.get("nome") or "").strip()
+    endereco = limpar_endereco(dados.get("endereco") or "")
+    modelo = (dados.get("modelo") or "").strip()
+    if not nome:
+        return None, "Dê um nome ao provedor (ex.: OpenRouter)."
+    partes = urllib.parse.urlparse(endereco)
+    if partes.scheme not in ("http", "https") or not partes.netloc:
+        return None, ("Endereço inválido. Cole o endereço da API, começando "
+                      "com https:// (ex.: https://openrouter.ai/api/v1).")
+    if not modelo:
+        return None, "Preencha o modelo (ex.: openrouter/free)."
+    return {"nome": nome, "endereco": endereco, "modelo": modelo}, None
 
 
 def fila_ativa(estado, env):
-    """Provedores ligados E com chave, na ordem da fila.
-    Devolve lista de dicts prontos para gerar o config.yaml."""
+    """Provedores ligados e com chave, na ordem da lista."""
     fila = []
-    for pid in estado["ordem"]:
-        if pid == CUSTOM_ID:
-            pers = estado["personalizado"]
-            if (
-                pers.get("ligado")
-                and pers.get("endereco", "").strip()
-                and pers.get("modelo", "").strip()
-                and env.get(CUSTOM_ENV, "").strip()
-            ):
-                fila.append({
-                    "id": CUSTOM_ID,
-                    "nome": pers.get("nome", "").strip() or "Provedor personalizado",
-                    "modelo_litellm": "openai/" + pers["modelo"].strip(),
-                    "api_base": pers["endereco"].strip().rstrip("/"),
-                    "env": CUSTOM_ENV,
-                    "timeout": None,
-                })
-            continue
-        prov = POR_ID[pid]
-        dados = estado["provedores"][pid]
-        if dados.get("ligado") and env.get(prov["env"], "").strip():
-            fila.append({
-                "id": pid,
-                "nome": prov["nome"],
-                "modelo_litellm": prov["prefixo"] + dados["modelo"].strip(),
-                "api_base": prov["api_base"],
-                "env": prov["env"],
-                "timeout": prov.get("fila_timeout"),
-            })
+    for prov in estado["provedores"]:
+        if prov.get("ligado") and env.get(var_da_chave(prov["id"]), "").strip():
+            fila.append(prov)
     return fila
 
 
-def gerar_config_yaml(estado, env):
-    """Gera o config.yaml do LiteLLM a partir das escolhas do painel.
-    O primeiro da fila vira o modelo principal 'coder'; se ele falhar
-    ou bater o limite, o LiteLLM tenta o próximo sozinho."""
+# ---------------------------------------------------------------------------
+# Configuração gerada: LiteLLM (fila) + OpenCode (modelo único)
+# ---------------------------------------------------------------------------
+def gerar_configs(estado=None, env=None):
+    estado = estado if estado is not None else ler_estado()
+    env = env if env is not None else ler_env()
     fila = fila_ativa(estado, env)
     linhas = [
         "# Gerado automaticamente pelo painel APIs Grátis — não precisa editar.",
-        "# Fila de APIs gratuitas com troca automática: se um provedor der",
-        "# erro ou bater o limite, o próximo da fila é tentado sozinho.",
+        "# Fila na ordem do painel: se um provedor der erro, bater o limite",
+        "# ou demorar mais de 60s, o próximo assume sozinho.",
         "",
     ]
     if not fila:
         linhas += [
-            "# NENHUM provedor ligado com chave ainda.",
-            "# Abra o painel (comando: apis-gratis), cole pelo menos uma",
-            "# chave, ligue o provedor e clique em Salvar.",
+            "# Nenhum provedor ligado com chave ainda.",
+            "# Abra o painel (comando: apis-gratis) e adicione um provedor.",
             "model_list: []",
             "",
         ]
     else:
         apelidos = []
         linhas.append("model_list:")
-        for i, item in enumerate(fila):
-            apelido = "coder" if i == 0 else f"coder-{item['id']}"
+        for i, prov in enumerate(fila):
+            apelido = "coder" if i == 0 else f"coder-{i + 1}"
             apelidos.append(apelido)
-            linhas.append(f"  # {i + 1}º da fila: {item['nome']}")
+            linhas.append(f"  # {i + 1}º da fila: {prov['nome']}")
             linhas.append(f"  - model_name: {apelido}")
             linhas.append("    litellm_params:")
-            linhas.append(f"      model: {json.dumps(item['modelo_litellm'])}")
-            if item["api_base"]:
-                linhas.append(f"      api_base: {json.dumps(item['api_base'])}")
-            linhas.append(f"      api_key: os.environ/{item['env']}")
-            if item.get("timeout"):
-                # Provedor lento (ex.: Kilo): se ele travar, a fila passa
-                # para o próximo em vez de esperar o limite geral de 180s.
-                # "timeout" limita a resposta completa e "stream_timeout"
-                # limita a espera pelo primeiro pedaço da resposta.
-                linhas.append(f"      timeout: {int(item['timeout'])}")
-                linhas.append(f"      stream_timeout: {int(item['timeout'])}")
+            linhas.append(f"      model: {json.dumps('openai/' + prov['modelo'])}")
+            linhas.append(f"      api_base: {json.dumps(prov['endereco'])}")
+            linhas.append(f"      api_key: os.environ/{var_da_chave(prov['id'])}")
+            linhas.append(f"      timeout: {FILA_TIMEOUT}")
+            linhas.append(f"      stream_timeout: {FILA_TIMEOUT}")
             linhas.append("")
         linhas.append("router_settings:")
-        linhas.append("  routing_strategy: simple-shuffle")
-        linhas.append("  num_retries: 1")
-        linhas.append("  allowed_fails: 2")
-        linhas.append("  cooldown_time: 120")
+        linhas.append("  num_retries: 0")
+        linhas.append("  allowed_fails: 1")
+        linhas.append("  cooldown_time: 60")
         linhas.append("  fallbacks:")
         for i, apelido in enumerate(apelidos):
             proximos = apelidos[i + 1:]
@@ -413,29 +217,48 @@ def gerar_config_yaml(estado, env):
     ]
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     CONFIG_YAML.write_text("\n".join(linhas), encoding="utf-8")
+
+    opencode = {
+        "$schema": "https://opencode.ai/config.json",
+        "model": "litellm/coder",
+        "provider": {
+            "litellm": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "APIs Grátis (fila automática)",
+                "options": {
+                    "baseURL": f"http://127.0.0.1:{PROXY_PORT}/v1",
+                    "apiKey": "{env:LITELLM_MASTER_KEY}",
+                },
+                "models": {
+                    "coder": {
+                        "name": "Coder (fila automática de APIs)",
+                        "limit": {"context": 198000, "output": 64000},
+                    }
+                },
+            }
+        },
+    }
+    OPENCODE_JSON.write_text(
+        json.dumps(opencode, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8")
     return fila
 
 
 # ---------------------------------------------------------------------------
-# Proxy (motor LiteLLM em 127.0.0.1:4000)
+# Motor (LiteLLM em 127.0.0.1:4000)
 # ---------------------------------------------------------------------------
-def master_key(env=None):
-    env = env if env is not None else ler_env()
-    return env.get("LITELLM_MASTER_KEY", "")
-
-
-def proxy_responde():
-    """Testa se o motor está de pé (sem expor chave nenhuma)."""
+def motor_responde():
     for caminho, usar_chave in (("/health/liveliness", False), ("/v1/models", True)):
         try:
             req = urllib.request.Request(f"http://127.0.0.1:{PROXY_PORT}{caminho}")
-            if usar_chave and master_key():
-                req.add_header("Authorization", f"Bearer {master_key()}")
+            chave = ler_env().get("LITELLM_MASTER_KEY", "")
+            if usar_chave and chave:
+                req.add_header("Authorization", f"Bearer {chave}")
             with urllib.request.urlopen(req, timeout=2) as resp:
                 if resp.status < 500:
                     return True
         except urllib.error.HTTPError as e:
-            if e.code < 500:  # respondeu (ex.: 401) = está de pé
+            if e.code < 500:
                 return True
         except OSError:
             continue
@@ -459,43 +282,54 @@ def processo_vivo(pid):
         return False
 
 
-def achar_litellm():
-    caminho = shutil.which("litellm") or str(HOME / ".local" / "bin" / "litellm")
-    return caminho if Path(caminho).exists() else None
+def achar_binario(nome, *extras):
+    caminho = shutil.which(nome)
+    if caminho:
+        return caminho
+    for extra in extras:
+        if Path(extra).exists():
+            return str(extra)
+    return None
 
 
-def ligar_proxy():
-    if proxy_responde():
+def ligar_motor():
+    if motor_responde():
         return True, "O motor já estava ligado."
-    binario = achar_litellm()
+    fila = gerar_configs()
+    if not fila:
+        return False, ("Adicione pelo menos um provedor ligado com chave "
+                       "antes de ligar o motor.")
+    binario = achar_binario("litellm", HOME / ".local" / "bin" / "litellm")
     if not binario:
         return False, ("Não achei o LiteLLM instalado. Rode o instalador "
-                       "de novo (comando de 1 clique no README).")
-    if not CONFIG_YAML.exists():
-        gerar_config_yaml(ler_estado(), ler_env())
+                       "de novo (comando no README).")
+    garantir_master_key()
     env = dict(os.environ)
     env.update({k: v for k, v in ler_env().items() if v})
     env["PATH"] = str(HOME / ".local" / "bin") + os.pathsep + env.get("PATH", "")
+    # Endereços locais nunca passam por proxy da rede (e um NO_PROXY
+    # estranho no ambiente não pode derrubar o motor).
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    env["no_proxy"] = "127.0.0.1,localhost"
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     log = open(LOG_FILE, "ab")
     proc = subprocess.Popen(
         [binario, "--config", str(CONFIG_YAML),
          "--host", "127.0.0.1", "--port", str(PROXY_PORT)],
         stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-        env=env, start_new_session=True,
-    )
+        env=env, start_new_session=True)
     PID_FILE.write_text(str(proc.pid), encoding="utf-8")
-    for _ in range(30):  # espera até ~15s o motor responder
-        if proxy_responde():
-            return True, "Motor ligado! Já pode abrir o Claude Code ou o OpenCode."
+    for _ in range(120):  # espera até ~60s o motor responder
+        if motor_responde():
+            return True, "Motor ligado! Já pode abrir o OpenCode."
         if proc.poll() is not None:
             break
         time.sleep(0.5)
-    return False, ("O motor não respondeu. Veja o arquivo de registro em "
+    return False, ("O motor não respondeu. Veja o registro em "
                    "~/.config/apis-gratis/proxy.log ou tente de novo.")
 
 
-def desligar_proxy():
+def desligar_motor():
     pid = pid_salvo()
     if pid and processo_vivo(pid):
         try:
@@ -505,7 +339,7 @@ def desligar_proxy():
                 os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
-        for _ in range(20):
+        for _ in range(40):
             if not processo_vivo(pid):
                 break
             time.sleep(0.25)
@@ -521,21 +355,25 @@ def desligar_proxy():
     return True, "Motor desligado."
 
 
-def reiniciar_proxy_se_ligado():
-    if pid_salvo() and processo_vivo(pid_salvo()) or proxy_responde():
-        desligar_proxy()
-        ok, _ = ligar_proxy()
-        return ok
-    return None
+def aplicar_mudanca():
+    """Depois de salvar provedores/ordem: regenera as configs e, se o
+    motor estiver ligado, reinicia para a mudança valer na hora."""
+    fila = gerar_configs()
+    if motor_responde() or processo_vivo(pid_salvo()):
+        desligar_motor()
+        if not fila:
+            return "Salvo. O motor foi desligado porque a fila ficou vazia."
+        ok, msg = ligar_motor()
+        if ok:
+            return "Salvo e motor reiniciado com a fila nova. ✓"
+        return f"Salvo, mas o motor não religou: {msg}"
+    return "Salvo. ✓"
 
 
 # ---------------------------------------------------------------------------
-# Teste de chave (chamada mínima real à API do provedor)
+# Teste de um provedor (chamada mínima real)
 # ---------------------------------------------------------------------------
 def _eh_timeout(erro):
-    """True se o erro foi 'demorou demais', e não falha de conexão.
-    O urllib levanta timeout de vários jeitos: TimeoutError/socket.timeout
-    direto, ou URLError com o motivo (reason) sendo um timeout."""
     if isinstance(erro, (TimeoutError, socket.timeout)):
         return True
     motivo = getattr(erro, "reason", None)
@@ -545,45 +383,22 @@ def _eh_timeout(erro):
     return "timed out" in texto or "timeout" in texto
 
 
-def testar_provedor(pid, chave_digitada="", personalizado=None):
-    env = ler_env()
-    # Modelos gratuitos podem demorar: espera generosa no teste
-    # (Kilo até 2 min; os demais, 1 min).
-    timeout = 60
-    if pid == CUSTOM_ID:
-        pers = personalizado or ler_estado()["personalizado"]
-        base = (pers.get("endereco") or "").strip().rstrip("/")
-        modelo = (pers.get("modelo") or "").strip()
-        chave = chave_digitada.strip() or env.get(CUSTOM_ENV, "")
-        if not base or not modelo:
-            return False, "Preencha o endereço e o modelo do provedor personalizado."
-    elif pid in POR_ID:
-        prov = POR_ID[pid]
-        base = prov["teste_base"]
-        modelo = ler_estado()["provedores"][pid]["modelo"]
-        chave = chave_digitada.strip() or env.get(prov["env"], "")
-        timeout = int(prov.get("teste_timeout") or timeout)
-    else:
-        return False, "Provedor desconhecido."
+def testar(endereco, modelo, chave):
     if not chave:
-        return False, "Cole a chave primeiro (ou salve uma) para poder testar."
-
+        return False, "Cole a chave primeiro para poder testar."
     corpo = json.dumps({
         "model": modelo,
         "messages": [{"role": "user", "content": "ping"}],
         "max_tokens": 5,
     }).encode("utf-8")
     req = urllib.request.Request(
-        base.rstrip("/") + "/chat/completions",
+        limpar_endereco(endereco) + "/chat/completions",
         data=corpo,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {chave}",
-        },
-        method="POST",
-    )
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {chave}"},
+        method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=TESTE_TIMEOUT) as resp:
             resp.read()
         return True, "Funcionou! A chave está válida e o modelo respondeu. ✓"
     except urllib.error.HTTPError as e:
@@ -593,91 +408,115 @@ def testar_provedor(pid, chave_digitada="", personalizado=None):
         except OSError:
             pass
         if e.code in (401, 403):
-            return False, "A chave foi recusada. Confira se copiou a chave inteira, sem espaços."
+            return False, ("A chave foi recusada. Confira se copiou a chave "
+                           "inteira, sem espaços.")
         if e.code == 404:
-            return False, "Não achei esse modelo nesse provedor. Confira o nome do modelo."
+            return False, ("Não achei esse modelo nesse endereço. Confira o "
+                           "nome do modelo e o endereço da API.")
         if e.code == 429:
-            return False, ("A chave é válida, mas o limite gratuito já foi "
-                           "atingido por agora. Tente de novo mais tarde.")
+            return False, ("A chave é válida, mas o limite foi atingido por "
+                           "agora. Tente de novo mais tarde ou deixe esse "
+                           "provedor mais para baixo na fila.")
         return False, f"O provedor respondeu com erro {e.code}. {detalhe}".strip()
     except OSError as e:
         if _eh_timeout(e):
-            espera = ("2 minutos" if timeout >= 120
-                      else f"{timeout} segundos")
+            espera = ("2 minutos" if TESTE_TIMEOUT >= 120
+                      else f"{TESTE_TIMEOUT} segundos")
             return False, (
                 f"O modelo demorou demais para responder (esperei até "
-                f"{espera}). A conexão com o provedor funcionou, então "
-                "não parece ser sua internet: tente de novo mais tarde "
-                "ou deixe esse provedor mais para baixo na fila.")
-        return False, ("Não consegui falar com o provedor. Confira sua "
-                       "internet e tente de novo.")
+                f"{espera}). A conexão com o provedor funcionou, então não "
+                "parece ser sua internet: tente de novo mais tarde ou deixe "
+                "esse provedor mais para baixo na fila.")
+        return False, ("Não consegui conectar nesse endereço. Confira o "
+                       "endereço da API e sua internet, e tente de novo.")
 
 
 # ---------------------------------------------------------------------------
-# Abrir Claude Code / OpenCode num terminal, já configurados
+# Pasta do projeto e abertura do OpenCode
 # ---------------------------------------------------------------------------
-def comando_app(app, pasta=None):
-    """Comando de terminal que entra na pasta do projeto e lê a
-    chave-mestra do .env (sem mostrá-la)."""
-    if pasta is None:
-        pasta, _ = pasta_projeto_atual()
-    entrar = f"cd {shlex.quote(str(pasta))} || exit 1; "
-    ler_master = (
+def listar_pastas(caminho):
+    base = Path(caminho).expanduser() if caminho else HOME
+    if not base.is_dir():
+        base = HOME
+    pastas = []
+    try:
+        for item in sorted(base.iterdir(), key=lambda p: p.name.lower()):
+            if item.is_dir() and not item.name.startswith("."):
+                pastas.append({"nome": item.name, "caminho": str(item)})
+    except OSError:
+        pass
+    atalhos = []
+    for nome in ("", "Documentos", "Documents", "Área de Trabalho",
+                 "Desktop", "projetos", "Projetos"):
+        alvo = HOME / nome if nome else HOME
+        if alvo.is_dir():
+            atalhos.append({"nome": nome or "Início (home)",
+                            "caminho": str(alvo)})
+    pai = str(base.parent) if base.parent != base else ""
+    return {"atual": str(base), "pai": pai, "pastas": pastas,
+            "atalhos": atalhos}
+
+
+def comando_opencode(pasta):
+    """Comando que entra na pasta (mesmo com espaços), lê a chave-mestra
+    do .env sem mostrá-la e abre o OpenCode usando a fila do painel."""
+    return (
+        f"cd {shlex.quote(str(pasta))} || exit 1; "
         "export LITELLM_MASTER_KEY=\"$(grep '^LITELLM_MASTER_KEY=' "
         "\"$HOME/.config/apis-gratis/.env\" | cut -d= -f2-)\"; "
+        "export OPENCODE_CONFIG=\"$HOME/.config/apis-gratis/opencode.json\"; "
+        "unset OPENCODE_CONFIG_CONTENT; "
+        "export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:$PATH\"; "
+        "exec opencode --model litellm/coder"
     )
-    if app == "claude":
-        return (
-            entrar
-            + ler_master
-            + "unset ANTHROPIC_API_KEY; "
-            + "export ANTHROPIC_BASE_URL=http://127.0.0.1:4000; "
-            + "export ANTHROPIC_AUTH_TOKEN=\"$LITELLM_MASTER_KEY\"; "
-            + "export ANTHROPIC_MODEL=coder; "
-            + "export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1; "
-            + "exec claude"
-        )
-    return entrar + ler_master + "exec opencode"
 
 
-def abrir_app(app):
-    nome = "Claude Code" if app == "claude" else "OpenCode"
-    binario = "claude" if app == "claude" else "opencode"
-    if not (shutil.which(binario) or (HOME / ".local" / "bin" / binario).exists()
-            or (HOME / ".opencode" / "bin" / binario).exists()):
-        return False, (f"O {nome} ainda não está instalado. Rode o instalador "
-                       "de novo (comando de 1 clique no README)."), None
-    if not proxy_responde():
-        ok, msg = ligar_proxy()
+def abrir_opencode():
+    estado = ler_estado()
+    pasta = (estado.get("pasta_projeto") or "").strip()
+    if not pasta:
+        return False, ("Escolha primeiro a pasta do seu projeto aqui no "
+                       "painel (botão \"Escolher pasta\"). Assim o OpenCode "
+                       "abre no lugar certo."), None
+    if not Path(pasta).is_dir():
+        return False, (f"A pasta escolhida não existe mais: {pasta}. "
+                       "Escolha outra pasta aqui no painel."), None
+    if not fila_ativa(estado, ler_env()):
+        return False, ("Adicione pelo menos um provedor ligado com chave "
+                       "antes de abrir o OpenCode."), None
+    if not achar_binario("opencode", HOME / ".opencode" / "bin" / "opencode",
+                         HOME / ".local" / "bin" / "opencode"):
+        return False, ("O OpenCode ainda não está instalado. Rode o "
+                       "instalador de novo (comando no README)."), None
+    gerar_configs()
+    if not motor_responde():
+        ok, msg = ligar_motor()
         if not ok:
             return False, f"Não consegui ligar o motor antes de abrir: {msg}", None
-    pasta, aviso = pasta_projeto_atual()
-    comando = comando_app(app, pasta)
+    comando = comando_opencode(pasta)
     env = dict(os.environ)
     env["PATH"] = (str(HOME / ".local" / "bin") + os.pathsep
                    + str(HOME / ".opencode" / "bin") + os.pathsep
                    + env.get("PATH", ""))
-    pasta_txt = str(pasta)
     terminais = [
-        ("gnome-terminal", ["gnome-terminal", f"--working-directory={pasta_txt}",
+        ("gnome-terminal", ["gnome-terminal",
+                            f"--working-directory={pasta}",
                             "--", "bash", "-lc", comando]),
-        ("konsole", ["konsole", "--workdir", pasta_txt,
+        ("konsole", ["konsole", "--workdir", pasta,
                      "-e", "bash", "-lc", comando]),
-        ("xfce4-terminal", ["xfce4-terminal", f"--working-directory={pasta_txt}",
+        ("xfce4-terminal", ["xfce4-terminal",
+                            f"--working-directory={pasta}",
                             "-e", f"bash -lc {shlex.quote(comando)}"]),
         ("xterm", ["xterm", "-e", "bash", "-lc", comando]),
     ]
     for nome_term, argv in terminais:
         if shutil.which(nome_term):
             try:
-                subprocess.Popen(argv, env=env, cwd=pasta_txt,
+                subprocess.Popen(argv, env=env, cwd=pasta,
                                  start_new_session=True,
                                  stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
-                msg = f"Abrindo o {nome} em {pasta_txt}…"
-                if aviso:
-                    msg = aviso + " " + msg
-                return True, msg, None
+                return True, f"Abrindo o OpenCode em {pasta}…", comando
             except OSError:
                 continue
     return False, ("Não achei um terminal para abrir automaticamente. "
@@ -699,7 +538,7 @@ PAGINA = r"""<!DOCTYPE html>
          background:#0f172a; color:#e2e8f0; }
   .wrap { max-width: 880px; margin: 0 auto; padding: 24px 16px 64px; }
   h1 { font-size: 30px; margin: 8px 0 4px; }
-  .sub { color:#94a3b8; margin: 0 0 20px; font-size: 16px; }
+  .sub { color:#94a3b8; margin: 0 0 20px; font-size: 16px; line-height:1.5; }
   .card { background:#1e293b; border:1px solid #334155; border-radius:16px;
           padding:20px; margin:16px 0; }
   .card h2 { margin:0 0 6px; font-size:20px; }
@@ -714,12 +553,11 @@ PAGINA = r"""<!DOCTYPE html>
   .verde { background:#22c55e; color:#052e16; }
   .vermelho { background:#ef4444; color:#fff; }
   .azul { background:#38bdf8; color:#082f49; }
-  .roxo { background:#a78bfa; color:#2e1065; }
   .cinza { background:#334155; color:#e2e8f0; }
-  .grande { font-size:19px; padding:16px 26px; flex:1; min-width:220px; }
+  .grande { font-size:19px; padding:16px 26px; width:100%; }
   .linha { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
   label { display:block; font-size:14px; color:#cbd5e1; margin:12px 0 6px; font-weight:600; }
-  input[type=text], input[type=password], input[type=url] {
+  input[type=text], input[type=password] {
     width:100%; padding:12px; border-radius:10px; border:1px solid #475569;
     background:#0f172a; color:#e2e8f0; font-size:16px; }
   .salva { color:#4ade80; font-size:14px; margin-top:6px; }
@@ -729,9 +567,6 @@ PAGINA = r"""<!DOCTYPE html>
   .liga { display:flex; align-items:center; gap:8px; font-size:16px; font-weight:600;
           margin:0; cursor:pointer; }
   .liga input { width:22px; height:22px; accent-color:#22c55e; }
-  a { color:#38bdf8; }
-  .aviso { background:#422006; border:1px solid #b45309; color:#fde68a;
-           border-radius:12px; padding:14px 16px; line-height:1.5; margin:16px 0; }
   .msg { margin-top:12px; font-size:15px; line-height:1.5; white-space:pre-wrap;
          word-break:break-word; }
   .msg.ok { color:#4ade80; } .msg.erro { color:#f87171; }
@@ -745,299 +580,321 @@ PAGINA = r"""<!DOCTYPE html>
                 color:#e2e8f0; border-radius:0; padding:12px 16px; font-weight:500; }
   .pasta-item:hover { background:#334155; }
   .atalho { padding:8px 14px; font-size:14px; }
+  .vazio { border:2px dashed #475569; border-radius:16px; padding:28px 20px;
+           text-align:center; color:#94a3b8; line-height:1.6; margin:16px 0; }
   .rodape { color:#64748b; font-size:14px; text-align:center; margin-top:28px; line-height:1.6; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>🚀 APIs Grátis</h1>
-  <p class="sub">Programe o dia todo com APIs gratuitas. Se uma bater o limite,
-     a próxima da fila assume sozinha — no Claude Code e no OpenCode.</p>
+  <p class="sub">Cadastre suas APIs, coloque na ordem que quiser e programe no
+     OpenCode. Se uma bater o limite ou demorar, a próxima da fila assume sozinha.</p>
 
   <div class="card">
-    <h2>Motor (proxy)</h2>
-    <p class="desc">É ele que recebe os pedidos do Claude Code/OpenCode e
-       distribui entre as APIs da fila. Precisa estar ligado para programar.</p>
+    <h2>Motor</h2>
+    <p class="desc">É ele que recebe os pedidos do OpenCode e distribui entre
+       as APIs da sua fila. Precisa estar ligado para programar — o botão
+       “Abrir OpenCode” liga sozinho se precisar.</p>
     <div class="status">
-      <span class="bolinha" id="bolinha"></span>
+      <div class="bolinha" id="bolinha"></div>
       <strong id="statusTexto">Verificando…</strong>
-      <span style="flex:1"></span>
-      <button class="verde" id="btnLigar">▶ Ligar motor</button>
-      <button class="vermelho" id="btnDesligar">⏹ Desligar</button>
+      <span id="filaTexto" style="color:#94a3b8"></span>
     </div>
-    <div class="msg" id="msgProxy"></div>
+    <div class="linha" style="margin-top:14px">
+      <button class="verde" id="btnLigar">Ligar motor</button>
+      <button class="vermelho" id="btnDesligar">Desligar motor</button>
+    </div>
+    <div class="msg" id="msgMotor"></div>
   </div>
 
   <div class="card">
-    <h2>Programar agora</h2>
-    <p class="desc">Abre o programa já configurado para usar a fila de APIs
-       grátis (o motor é ligado automaticamente, se precisar).</p>
-    <label for="pastaInput">📁 Pasta do projeto</label>
-    <p class="desc" id="pastaTexto" style="margin-bottom:8px"></p>
-    <input type="text" id="pastaInput" placeholder="Ex.: ~/projetos/meu-projeto">
-    <div class="linha" style="margin-top:12px">
-      <button class="cinza" id="btnEscolherPasta">📂 Escolher pasta</button>
-      <button class="cinza" id="btnUsarCaminho">Usar caminho digitado</button>
+    <h2>Suas APIs (a fila)</h2>
+    <p class="desc">A ordem importa: a primeira é a principal; se ela falhar,
+       a segunda assume, e assim por diante. Use as setinhas ↑ ↓ para mudar.
+       Só entram na fila as ligadas e com chave salva.</p>
+    <div id="lista"></div>
+    <div id="formNovo" style="display:none">
+      <label>Nome (para você reconhecer)</label>
+      <input type="text" id="novoNome" placeholder="Ex.: OpenRouter">
+      <label>Endereço da API</label>
+      <input type="text" id="novoEndereco" placeholder="Ex.: https://openrouter.ai/api/v1">
+      <label>Modelo</label>
+      <input type="text" id="novoModelo" placeholder="Ex.: openrouter/free">
+      <label>Chave (cole só aqui, nunca no chat)</label>
+      <input type="password" id="novoChave" placeholder="Cole a chave aqui" autocomplete="off">
+      <div class="linha" style="margin-top:16px">
+        <button class="verde" id="btnAdicionarConfirmar">Adicionar à fila</button>
+        <button class="cinza" id="btnAdicionarCancelar">Cancelar</button>
+      </div>
+      <div class="msg" id="msgNovo"></div>
     </div>
-    <div class="msg" id="msgPasta"></div>
+    <button class="azul grande" id="btnAdicionar" style="margin-top:8px">+ Adicionar provedor</button>
+  </div>
+
+  <div class="card">
+    <h2>Pasta do projeto</h2>
+    <p class="desc">O OpenCode abre dentro desta pasta, já no seu projeto.</p>
+    <p id="pastaAtual" style="font-size:16px">Nenhuma pasta escolhida ainda.</p>
+    <div class="linha">
+      <button class="cinza" id="btnEscolherPasta">📂 Escolher pasta</button>
+    </div>
     <div id="seletorPasta" style="display:none">
       <div class="linha" id="atalhosPasta" style="margin-top:14px"></div>
-      <p class="desc" style="margin:14px 0 0">Você está em: <strong id="pastaNavegando"></strong></p>
-      <div class="linha" style="margin-top:10px">
-        <button class="cinza" id="btnSubirPasta">⬆ Subir um nível</button>
-        <button class="verde" id="btnUsarEstaPasta">✅ Usar esta pasta</button>
-        <button class="cinza" id="btnFecharSeletor">Fechar</button>
-      </div>
+      <p style="margin:14px 0 0">Você está em: <strong id="pastaNavegando"></strong></p>
       <div class="pasta-lista" id="listaPastas"></div>
+      <div class="linha" style="margin-top:14px">
+        <button class="verde" id="btnUsarPasta">✅ Usar esta pasta</button>
+        <button class="cinza" id="btnFecharSeletor">Cancelar</button>
+      </div>
+      <label>Ou digite o caminho da pasta</label>
+      <input type="text" id="pastaDigitada" placeholder="Ex.: /home/voce/meu-projeto">
+      <div class="linha" style="margin-top:10px">
+        <button class="cinza" id="btnUsarDigitada">Usar o caminho digitado</button>
+      </div>
     </div>
-    <div class="linha" style="margin-top:18px">
-      <button class="roxo grande" id="btnClaude">Abrir Claude Code</button>
-      <button class="azul grande" id="btnOpenCode">Abrir OpenCode</button>
-    </div>
-    <div class="msg" id="msgApp"></div>
-    <div id="cmdCopiar"></div>
+    <div class="msg" id="msgPasta"></div>
   </div>
 
-  <div class="aviso">⚠️ <strong>Cuidado com o 100milionseek:</strong> é um site de
-    terceiro, de dono desconhecido (não é a DeepSeek). Use só para estudo e
-    projeto pessoal. Nunca mande senhas, chaves, dados de clientes ou código
-    privado sensível por nenhuma API gratuita.</div>
+  <button class="verde grande" id="btnAbrir">▶ Abrir OpenCode</button>
+  <div class="msg" id="msgAbrir"></div>
+  <code class="cmd" id="comandoManual" style="display:none"></code>
 
-  <h2 style="margin:28px 0 4px;">Fila de APIs</h2>
-  <p class="desc">Cole a chave de cada provedor que você tiver, ligue os que
-     quer usar e ordene com as setas ↑ ↓ — o <strong>1º da fila</strong> é o
-     principal; os outros entram quando ele falhar ou bater o limite.
-     Depois clique em <strong>Salvar</strong>.</p>
-  <div id="provedores"></div>
-
-  <div class="card">
-    <div class="linha">
-      <button class="verde grande" id="btnSalvar">💾 Salvar tudo</button>
-    </div>
-    <div class="msg" id="msgSalvar"></div>
-  </div>
-
-  <p class="rodape">Suas chaves ficam só neste computador
-     (~/.config/apis-gratis/.env) e nunca aparecem nesta página.<br>
-     Uma conta por pessoa em cada provedor — nada de criar contas em massa
-     para furar limite.</p>
+  <p class="rodape">Suas chaves ficam só no seu computador
+     (~/.config/apis-gratis/.env). Nunca cole uma chave em chat, site ou
+     mensagem — chave é como senha.</p>
 </div>
 
 <script>
-const $ = id => document.getElementById(id);
-let dados = null;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
 async function api(caminho, corpo) {
-  const opt = corpo ? {method:"POST", headers:{"Content-Type":"application/json"},
-                       body: JSON.stringify(corpo)} : {};
-  const r = await fetch(caminho, opt);
+  const r = await fetch(caminho, corpo === undefined ? {} : {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(corpo),
+  });
   return r.json();
 }
-function mostrar(id, texto, ok) {
-  const el = $(id); el.textContent = texto || "";
-  el.className = "msg " + (ok === true ? "ok" : ok === false ? "erro" : "");
+
+function mostrarMsg(id, r) {
+  const el = $(id);
+  el.textContent = r.mensagem || "";
+  el.className = "msg " + (r.ok ? "ok" : "erro");
 }
 
-function esc(t) {
-  return String(t ?? "").replace(/[&<>"']/g,
-    c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-}
-let pastaNavegando = "", pastaPai = null;
-
-function mostrarPastaAtual(caminho, aviso) {
-  $("pastaTexto").textContent = "O Claude Code vai abrir em: " + caminho +
-    (aviso ? " — " + aviso : "");
-  if (document.activeElement !== $("pastaInput")) $("pastaInput").value = caminho;
-}
-
-async function salvarPasta(caminho) {
-  const r = await api("/api/pasta", {caminho});
-  mostrar("msgPasta", r.mensagem, r.ok);
-  if (r.ok) {
-    $("seletorPasta").style.display = "none";
-    const s = await api("/api/status");
-    mostrarPastaAtual(s.pasta_projeto, s.pasta_aviso);
-  }
-  return r;
-}
-
-async function listarPastas(caminho) {
-  const r = await api("/api/pastas", {caminho});
-  if (!r.ok) { mostrar("msgPasta", r.mensagem, false); return; }
-  mostrar("msgPasta", "");
-  pastaNavegando = r.atual; pastaPai = r.pai;
-  $("pastaNavegando").textContent = r.atual;
-  $("btnSubirPasta").disabled = !r.pai;
-  const at = $("atalhosPasta"); at.innerHTML = "";
-  (r.atalhos || []).forEach(a => {
-    const b = document.createElement("button");
-    b.className = "cinza atalho"; b.textContent = a.nome;
-    b.onclick = () => listarPastas(a.caminho);
-    at.appendChild(b);
-  });
-  const lista = $("listaPastas"); lista.innerHTML = "";
-  if (!r.pastas.length) {
-    lista.innerHTML = '<p class="desc" style="padding:12px 16px;margin:0">' +
-      "Nenhuma subpasta aqui. Se esta é a pasta do projeto, clique em " +
-      "<strong>Usar esta pasta</strong>.</p>";
-  }
-  r.pastas.forEach(p => {
-    const b = document.createElement("button");
-    b.className = "pasta-item"; b.textContent = "📁 " + p.nome;
-    b.onclick = () => listarPastas(p.caminho);
-    lista.appendChild(b);
-  });
-}
+let pastaNavegando = "";
 
 async function atualizarStatus() {
   try {
-    const s = await api("/api/status");
-    $("bolinha").className = "bolinha " + (s.proxy ? "on" : "off");
-    $("statusTexto").textContent = s.proxy ? "Motor ligado ✓" : "Motor desligado";
-    $("btnLigar").disabled = s.proxy;
-    $("btnDesligar").disabled = !s.proxy;
-    if (s.pasta_projeto) mostrarPastaAtual(s.pasta_projeto, s.pasta_aviso);
+    const s = await api("/api/estado");
+    $("bolinha").className = "bolinha " + (s.motor ? "on" : "off");
+    $("statusTexto").textContent = s.motor ? "Motor ligado ✓" : "Motor desligado";
+    $("filaTexto").textContent = s.na_fila === 1
+      ? "1 API na fila" : s.na_fila + " APIs na fila";
+    $("btnLigar").disabled = s.motor;
+    $("btnDesligar").disabled = !s.motor;
+    $("pastaAtual").innerHTML = s.pasta_projeto
+      ? "Pasta escolhida: <strong>" + esc(s.pasta_projeto) + "</strong>"
+      : "Nenhuma pasta escolhida ainda.";
     return s;
   } catch (e) {
     $("statusTexto").textContent = "Não consegui falar com o painel";
   }
 }
 
-function cardProvedor(p, posicao) {
+function cardProvedor(p, posicao, total) {
   const div = document.createElement("div");
-  div.className = "card provedor"; div.dataset.id = p.id;
-  const chaveSalva = p.tem_chave
-    ? `<div class="salva">🔑 Chave salva ✓ (termina em …${p.chave_final}) — deixe o campo vazio para manter</div>` : "";
-  let extra = "";
-  if (p.id === "personalizado") {
-    extra = `
-      <label>Nome (do seu jeito)</label>
-      <input type="text" class="f-nome" value="${p.nome_personalizado || ""}" placeholder="Ex.: Minha API">
-      <label>Endereço da API (compatível com OpenAI)</label>
-      <input type="url" class="f-endereco" value="${p.endereco || ""}" placeholder="https://exemplo.com/v1">`;
-  }
+  div.className = "card"; div.dataset.id = p.id;
+  const salva = p.tem_chave
+    ? `<div class="salva">🔑 Chave salva ✓ (termina em …${esc(p.chave_final)}) — deixe o campo vazio para manter</div>` : "";
   div.innerHTML = `
     <div class="cabeca">
-      <h2><span class="pos">${posicao}º</span> ${p.nome}</h2>
-      <div class="setas">
-        <button class="cinza btn-sobe" title="Subir na fila">↑</button>
-        <button class="cinza btn-desce" title="Descer na fila">↓</button>
+      <h2><span class="pos">${posicao}º da fila</span> ${esc(p.nome)}</h2>
+      <div class="setas linha">
+        <button class="cinza" data-acao="subir" ${posicao === 1 ? "disabled" : ""}>↑</button>
+        <button class="cinza" data-acao="descer" ${posicao === total ? "disabled" : ""}>↓</button>
       </div>
     </div>
-    <p class="desc">${p.descricao}</p>
     <label class="liga"><input type="checkbox" class="f-ligado" ${p.ligado ? "checked" : ""}>
-      Usar este provedor na fila</label>
-    ${extra}
-    <label>Chave de API ${p.pegar_chave ? `· <a href="${p.pegar_chave}" target="_blank" rel="noopener">pegar chave grátis ↗</a>` : ""}</label>
-    <input type="password" class="f-chave" autocomplete="off"
-           placeholder="${p.tem_chave ? "•••••••• (chave já salva)" : "Cole sua chave aqui"}">
-    ${chaveSalva}
+      Ligado (entra na fila)</label>
+    <label>Nome</label>
+    <input type="text" class="f-nome" value="${esc(p.nome)}">
+    <label>Endereço da API</label>
+    <input type="text" class="f-endereco" value="${esc(p.endereco)}">
     <label>Modelo</label>
-    <input type="text" class="f-modelo" value="${p.modelo || ""}">
-    <div class="linha" style="margin-top:14px">
-      <button class="cinza btn-testar">Testar chave</button>
+    <input type="text" class="f-modelo" value="${esc(p.modelo)}">
+    <label>Chave</label>
+    <input type="password" class="f-chave" placeholder="Cole aqui só para trocar a chave" autocomplete="off">
+    ${salva}
+    <div class="linha" style="margin-top:16px">
+      <button class="verde" data-acao="salvar">Salvar</button>
+      <button class="azul" data-acao="testar">Testar</button>
+      <button class="cinza" data-acao="excluir">Excluir</button>
     </div>
-    <div class="msg msg-teste"></div>`;
-  div.querySelector(".btn-sobe").onclick = () => mover(div, -1);
-  div.querySelector(".btn-desce").onclick = () => mover(div, 1);
-  div.querySelector(".btn-testar").onclick = async ev => {
-    const btn = ev.target; btn.disabled = true;
-    btn.textContent = p.id === "kilo"
-      ? "Testando… pode levar até 2 min"
-      : "Testando… pode demorar um pouco";
-    const msg = div.querySelector(".msg-teste");
-    msg.className = "msg"; msg.textContent = "";
-    const corpo = {id: p.id, chave: div.querySelector(".f-chave").value};
-    if (p.id === "personalizado") {
-      corpo.personalizado = {
-        nome: div.querySelector(".f-nome").value,
-        endereco: div.querySelector(".f-endereco").value,
-        modelo: div.querySelector(".f-modelo").value,
-      };
-    }
+    <div class="msg"></div>`;
+
+  const msg = div.querySelector(".msg");
+  const lerForm = () => ({
+    nome: div.querySelector(".f-nome").value,
+    endereco: div.querySelector(".f-endereco").value,
+    modelo: div.querySelector(".f-modelo").value,
+    ligado: div.querySelector(".f-ligado").checked,
+    chave: div.querySelector(".f-chave").value,
+  });
+
+  div.querySelector('[data-acao="salvar"]').onclick = async (ev) => {
+    ev.target.disabled = true;
+    const r = await api("/api/provedores/" + p.id, lerForm());
+    msg.textContent = r.mensagem; msg.className = "msg " + (r.ok ? "ok" : "erro");
+    if (r.ok) carregar();
+    ev.target.disabled = false;
+  };
+  div.querySelector('[data-acao="testar"]').onclick = async (ev) => {
+    const btn = ev.target;
+    btn.disabled = true; btn.textContent = "Testando… pode demorar até 2 min";
+    msg.textContent = ""; msg.className = "msg";
     try {
-      const r = await api("/api/testar", corpo);
+      const r = await api("/api/provedores/" + p.id + "/testar", lerForm());
       msg.textContent = r.mensagem; msg.className = "msg " + (r.ok ? "ok" : "erro");
-    } catch (e) { msg.textContent = "Erro ao testar."; msg.className = "msg erro"; }
-    btn.disabled = false; btn.textContent = "Testar chave";
+    } catch (e) {
+      msg.textContent = "Erro ao testar."; msg.className = "msg erro";
+    }
+    btn.disabled = false; btn.textContent = "Testar";
+  };
+  div.querySelector('[data-acao="excluir"]').onclick = async () => {
+    if (!confirm("Excluir " + p.nome + " da fila? A chave salva dele também será apagada.")) return;
+    const r = await api("/api/provedores/" + p.id + "/excluir", {});
+    if (r.ok) carregar();
+    else { msg.textContent = r.mensagem; msg.className = "msg erro"; }
+  };
+  for (const direcao of ["subir", "descer"]) {
+    div.querySelector(`[data-acao="${direcao}"]`).onclick = async () => {
+      await api("/api/provedores/" + p.id, lerForm());
+      await api("/api/provedores/" + p.id + "/mover", {direcao});
+      carregar();
+    };
+  }
+  div.querySelector(".f-ligado").onchange = async () => {
+    const r = await api("/api/provedores/" + p.id, lerForm());
+    msg.textContent = r.mensagem; msg.className = "msg " + (r.ok ? "ok" : "erro");
+    atualizarStatus();
   };
   return div;
 }
 
-function renumerar() {
-  document.querySelectorAll("#provedores .provedor").forEach((div, i) => {
-    div.querySelector(".pos").textContent = (i + 1) + "º";
-  });
-}
-function mover(div, direcao) {
-  const pai = div.parentNode;
-  if (direcao < 0 && div.previousElementSibling)
-    pai.insertBefore(div, div.previousElementSibling);
-  if (direcao > 0 && div.nextElementSibling)
-    pai.insertBefore(div.nextElementSibling, div);
-  renumerar();
-}
-
 async function carregar() {
-  dados = await api("/api/status");
-  const caixa = $("provedores"); caixa.innerHTML = "";
-  dados.provedores.forEach((p, i) => caixa.appendChild(cardProvedor(p, i + 1)));
-  await atualizarStatus();
+  const s = await atualizarStatus();
+  const lista = $("lista");
+  lista.innerHTML = "";
+  if (!s || !s.provedores.length) {
+    lista.innerHTML = `<div class="vazio">Nenhum provedor cadastrado ainda.<br>
+      Clique em <strong>+ Adicionar provedor</strong> e cadastre a primeira API
+      com nome, endereço, modelo e chave.</div>`;
+    return;
+  }
+  s.provedores.forEach((p, i) =>
+    lista.appendChild(cardProvedor(p, i + 1, s.provedores.length)));
 }
 
-$("btnLigar").onclick = async () => {
-  $("btnLigar").disabled = true; mostrar("msgProxy", "Ligando o motor…");
-  const r = await api("/api/proxy", {acao: "ligar"});
-  mostrar("msgProxy", r.mensagem, r.ok); await atualizarStatus();
+$("btnAdicionar").onclick = () => {
+  $("formNovo").style.display = "block";
+  $("btnAdicionar").style.display = "none";
+  $("novoNome").focus();
+};
+$("btnAdicionarCancelar").onclick = () => {
+  $("formNovo").style.display = "none";
+  $("btnAdicionar").style.display = "block";
+};
+$("btnAdicionarConfirmar").onclick = async (ev) => {
+  ev.target.disabled = true;
+  const r = await api("/api/provedores", {
+    nome: $("novoNome").value,
+    endereco: $("novoEndereco").value,
+    modelo: $("novoModelo").value,
+    chave: $("novoChave").value,
+    ligado: true,
+  });
+  mostrarMsg("msgNovo", r);
+  ev.target.disabled = false;
+  if (r.ok) {
+    $("novoNome").value = $("novoEndereco").value =
+      $("novoModelo").value = $("novoChave").value = "";
+    $("formNovo").style.display = "none";
+    $("btnAdicionar").style.display = "block";
+    carregar();
+  }
+};
+
+$("btnLigar").onclick = async (ev) => {
+  ev.target.disabled = true; ev.target.textContent = "Ligando…";
+  mostrarMsg("msgMotor", await api("/api/motor", {acao: "ligar"}));
+  ev.target.textContent = "Ligar motor";
+  atualizarStatus();
 };
 $("btnDesligar").onclick = async () => {
-  const r = await api("/api/proxy", {acao: "desligar"});
-  mostrar("msgProxy", r.mensagem, r.ok); await atualizarStatus();
+  mostrarMsg("msgMotor", await api("/api/motor", {acao: "desligar"}));
+  atualizarStatus();
 };
 
-async function abrir(app, btn) {
-  btn.disabled = true; mostrar("msgApp", "Preparando…"); $("cmdCopiar").innerHTML = "";
-  const r = await api("/api/abrir", {app});
-  mostrar("msgApp", r.mensagem, r.ok);
-  if (r.comando) $("cmdCopiar").innerHTML =
-    `<code class="cmd">${r.comando.replace(/</g, "&lt;")}</code>`;
-  btn.disabled = false; await atualizarStatus();
+async function navegarPasta(caminho) {
+  const r = await api("/api/pastas?caminho=" + encodeURIComponent(caminho || ""));
+  pastaNavegando = r.atual;
+  $("pastaNavegando").textContent = r.atual;
+  const atalhos = $("atalhosPasta");
+  atalhos.innerHTML = "";
+  for (const a of r.atalhos) {
+    const b = document.createElement("button");
+    b.className = "cinza atalho"; b.textContent = a.nome;
+    b.onclick = () => navegarPasta(a.caminho);
+    atalhos.appendChild(b);
+  }
+  const lista = $("listaPastas");
+  lista.innerHTML = "";
+  if (r.pai) {
+    const b = document.createElement("button");
+    b.className = "pasta-item"; b.textContent = "⬆ Voltar (pasta acima)";
+    b.onclick = () => navegarPasta(r.pai);
+    lista.appendChild(b);
+  }
+  for (const p of r.pastas) {
+    const b = document.createElement("button");
+    b.className = "pasta-item"; b.textContent = "📁 " + p.nome;
+    b.onclick = () => navegarPasta(p.caminho);
+    lista.appendChild(b);
+  }
+  if (!r.pastas.length) {
+    const d = document.createElement("div");
+    d.className = "pasta-item"; d.textContent = "(nenhuma subpasta aqui)";
+    lista.appendChild(d);
+  }
 }
-$("btnClaude").onclick = e => abrir("claude", e.target);
-$("btnOpenCode").onclick = e => abrir("opencode", e.target);
 
-$("btnSalvar").onclick = async () => {
-  const btn = $("btnSalvar"); btn.disabled = true; btn.textContent = "Salvando…";
-  const ordem = [], provedores = {}; let personalizado = null;
-  document.querySelectorAll("#provedores .provedor").forEach(div => {
-    const id = div.dataset.id; ordem.push(id);
-    const item = {
-      ligado: div.querySelector(".f-ligado").checked,
-      modelo: div.querySelector(".f-modelo").value.trim(),
-      chave: div.querySelector(".f-chave").value.trim(),
-    };
-    if (id === "personalizado") {
-      personalizado = {...item,
-        nome: div.querySelector(".f-nome").value.trim(),
-        endereco: div.querySelector(".f-endereco").value.trim()};
-    } else provedores[id] = item;
-  });
-  try {
-    const r = await api("/api/salvar", {ordem, provedores, personalizado});
-    mostrar("msgSalvar", r.mensagem, r.ok);
-    if (r.ok) await carregar();
-  } catch (e) { mostrar("msgSalvar", "Erro ao salvar.", false); }
-  btn.disabled = false; btn.textContent = "💾 Salvar tudo";
-};
-
-$("btnEscolherPasta").onclick = async () => {
+$("btnEscolherPasta").onclick = () => {
   $("seletorPasta").style.display = "block";
-  await listarPastas($("pastaInput").value.trim() || "~");
+  navegarPasta("");
 };
-$("btnUsarCaminho").onclick = () => salvarPasta($("pastaInput").value.trim());
-$("btnSubirPasta").onclick = () => { if (pastaPai) listarPastas(pastaPai); };
-$("btnUsarEstaPasta").onclick = () => salvarPasta(pastaNavegando);
 $("btnFecharSeletor").onclick = () => { $("seletorPasta").style.display = "none"; };
+async function usarPasta(caminho) {
+  const r = await api("/api/pasta", {caminho});
+  mostrarMsg("msgPasta", r);
+  if (r.ok) { $("seletorPasta").style.display = "none"; atualizarStatus(); }
+}
+$("btnUsarPasta").onclick = () => usarPasta(pastaNavegando);
+$("btnUsarDigitada").onclick = () => usarPasta($("pastaDigitada").value);
+
+$("btnAbrir").onclick = async (ev) => {
+  ev.target.disabled = true; ev.target.textContent = "Abrindo…";
+  const r = await api("/api/abrir-opencode", {});
+  mostrarMsg("msgAbrir", r);
+  const cmd = $("comandoManual");
+  if (!r.ok && r.comando) { cmd.textContent = r.comando; cmd.style.display = "block"; }
+  else cmd.style.display = "none";
+  ev.target.disabled = false; ev.target.textContent = "▶ Abrir OpenCode";
+  atualizarStatus();
+};
 
 carregar();
 setInterval(atualizarStatus, 5000);
@@ -1047,195 +904,201 @@ setInterval(atualizarStatus, 5000);
 """
 
 
-def dados_para_pagina():
+# ---------------------------------------------------------------------------
+# Servidor HTTP local
+# ---------------------------------------------------------------------------
+def estado_publico():
     estado = ler_estado()
     env = ler_env()
     provedores = []
-    for pid in estado["ordem"]:
-        if pid == CUSTOM_ID:
-            pers = estado["personalizado"]
-            chave = env.get(CUSTOM_ENV, "")
-            provedores.append({
-                "id": CUSTOM_ID,
-                "nome": "Outro provedor (personalizado)",
-                "descricao": "Achou outra API gratuita compatível com OpenAI? "
-                             "Adicione aqui: nome, endereço, modelo e chave.",
-                "ligado": pers.get("ligado", False),
-                "modelo": pers.get("modelo", ""),
-                "nome_personalizado": pers.get("nome", ""),
-                "endereco": pers.get("endereco", ""),
-                "tem_chave": bool(chave.strip()),
-                "chave_final": chave.strip()[-4:] if chave.strip() else "",
-                "pegar_chave": None,
-            })
-        else:
-            prov = POR_ID[pid]
-            chave = env.get(prov["env"], "")
-            provedores.append({
-                "id": pid,
-                "nome": prov["nome"],
-                "descricao": prov["descricao"],
-                "ligado": estado["provedores"][pid]["ligado"],
-                "modelo": estado["provedores"][pid]["modelo"],
-                "tem_chave": bool(chave.strip()),
-                "chave_final": chave.strip()[-4:] if chave.strip() else "",
-                "pegar_chave": prov["pegar_chave"],
-            })
-    pasta, aviso = pasta_projeto_atual(estado)
-    return {"proxy": proxy_responde(), "provedores": provedores,
-            "pasta_projeto": str(pasta),
-            "pasta_salva": estado.get("pasta_projeto", str(HOME)),
-            "pasta_aviso": aviso}
+    for prov in estado["provedores"]:
+        chave = env.get(var_da_chave(prov["id"]), "")
+        provedores.append({
+            "id": prov["id"], "nome": prov["nome"],
+            "endereco": prov["endereco"], "modelo": prov["modelo"],
+            "ligado": bool(prov.get("ligado")),
+            "tem_chave": bool(chave.strip()),
+            "chave_final": chave.strip()[-4:] if chave.strip() else "",
+        })
+    return {
+        "ok": True,
+        "provedores": provedores,
+        "pasta_projeto": estado.get("pasta_projeto", ""),
+        "motor": motor_responde(),
+        "na_fila": len(fila_ativa(estado, env)),
+    }
 
 
-def salvar(dados):
-    estado = ler_estado()
-    env = ler_env()
-
-    ordem = [i for i in dados.get("ordem", []) if i in ORDEM_PADRAO]
-    for i in ORDEM_PADRAO:
-        if i not in ordem:
-            ordem.append(i)
-    estado["ordem"] = ordem
-
-    for pid, item in (dados.get("provedores") or {}).items():
-        if pid not in POR_ID or not isinstance(item, dict):
-            continue
-        estado["provedores"][pid]["ligado"] = bool(item.get("ligado"))
-        if item.get("modelo", "").strip():
-            estado["provedores"][pid]["modelo"] = item["modelo"].strip()
-        if item.get("chave", "").strip():  # campo vazio = manter a salva
-            env[POR_ID[pid]["env"]] = item["chave"].strip()
-
-    pers = dados.get("personalizado")
-    if isinstance(pers, dict):
-        estado["personalizado"] = {
-            "nome": (pers.get("nome") or "").strip(),
-            "endereco": (pers.get("endereco") or "").strip(),
-            "modelo": (pers.get("modelo") or "").strip(),
-            "ligado": bool(pers.get("ligado")),
-        }
-        if pers.get("chave", "").strip():
-            env[CUSTOM_ENV] = pers["chave"].strip()
-
-    if not env.get("LITELLM_MASTER_KEY", "").strip():
-        env["LITELLM_MASTER_KEY"] = "sk-local-" + secrets.token_hex(16)
-
-    gravar_estado(estado)
-    gravar_env(env)
-    fila = gerar_config_yaml(estado, env)
-
-    if not fila:
-        return False, ("Salvei suas escolhas, mas nenhum provedor está ligado "
-                       "com chave. Cole pelo menos uma chave, ligue o "
-                       "provedor e salve de novo.")
-    nomes = " → ".join(item["nome"] for item in fila)
-    reiniciou = reiniciar_proxy_se_ligado()
-    extra = ""
-    if reiniciou is True:
-        extra = " O motor foi reiniciado para aplicar."
-    elif reiniciou is False:
-        extra = " Atenção: o motor não voltou a responder; tente ligar de novo."
-    return True, f"Salvo! Fila atual: {nomes}.{extra}"
+def achar_provedor(estado, pid):
+    for prov in estado["provedores"]:
+        if prov["id"] == pid:
+            return prov
+    return None
 
 
-# ---------------------------------------------------------------------------
-# Servidor HTTP (só 127.0.0.1)
-# ---------------------------------------------------------------------------
 class Painel(BaseHTTPRequestHandler):
-    def log_message(self, *args):  # silêncio no terminal
-        pass
+    def log_message(self, *args):
+        pass  # sem registro de acessos (e nenhuma chave em log)
 
-    def responder_json(self, obj, status=200):
-        corpo = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    def responder_json(self, dados, status=200):
+        corpo = json.dumps(dados, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(corpo)))
-        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(corpo)
 
-    def ler_corpo(self):
-        try:
-            tamanho = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            tamanho = 0
-        if tamanho <= 0 or tamanho > 1_000_000:
-            return {}
-        try:
-            return json.loads(self.rfile.read(tamanho).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            return {}
+    def host_ok(self):
+        host = (self.headers.get("Host") or "").split(":")[0]
+        return host in ("127.0.0.1", "localhost")
 
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
+        if not self.host_ok():
+            return self.responder_json({"ok": False, "mensagem": "Acesso negado."}, 403)
+        rota = urllib.parse.urlparse(self.path)
+        if rota.path == "/":
             corpo = PAGINA.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(corpo)))
-            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(corpo)
-        elif self.path == "/api/status":
-            self.responder_json(dados_para_pagina())
+        elif rota.path == "/api/estado":
+            self.responder_json(estado_publico())
+        elif rota.path == "/api/pastas":
+            caminho = urllib.parse.parse_qs(rota.query).get("caminho", [""])[0]
+            self.responder_json({"ok": True, **listar_pastas(caminho)})
         else:
-            self.responder_json({"ok": False, "mensagem": "Página não encontrada."}, 404)
+            self.responder_json({"ok": False, "mensagem": "Não achei isso."}, 404)
 
     def do_POST(self):
-        dados = self.ler_corpo()
+        if not self.host_ok():
+            return self.responder_json({"ok": False, "mensagem": "Acesso negado."}, 403)
         try:
-            if self.path == "/api/salvar":
-                ok, msg = salvar(dados)
-                self.responder_json({"ok": ok, "mensagem": msg})
-            elif self.path == "/api/pastas":
-                ok, msg, dados_pastas = listar_pastas(dados.get("caminho", ""))
-                resposta = {"ok": ok, "mensagem": msg}
-                if dados_pastas:
-                    resposta.update(dados_pastas)
-                self.responder_json(resposta)
-            elif self.path == "/api/pasta":
-                ok, msg = salvar_pasta(dados.get("caminho", ""))
-                self.responder_json({"ok": ok, "mensagem": msg})
-            elif self.path == "/api/proxy":
-                if dados.get("acao") == "ligar":
-                    ok, msg = ligar_proxy()
+            tamanho = int(self.headers.get("Content-Length") or 0)
+            dados = json.loads(self.rfile.read(tamanho) or b"{}")
+            if not isinstance(dados, dict):
+                raise ValueError
+        except (ValueError, OSError):
+            return self.responder_json(
+                {"ok": False, "mensagem": "Pedido inválido."}, 400)
+        rota = urllib.parse.urlparse(self.path).path
+        with TRAVA:
+            try:
+                self.tratar_post(rota, dados)
+            except Exception:
+                self.responder_json(
+                    {"ok": False,
+                     "mensagem": "Algo deu errado no painel. Tente de novo."},
+                    500)
+
+    def tratar_post(self, rota, dados):
+        # Adicionar provedor
+        if rota == "/api/provedores":
+            limpo, erro = validar_provedor(dados)
+            if erro:
+                return self.responder_json({"ok": False, "mensagem": erro})
+            estado = ler_estado()
+            pid = secrets.token_hex(4)
+            estado["provedores"].append({
+                "id": pid, **limpo,
+                "ligado": bool(dados.get("ligado", True)),
+            })
+            chave = (dados.get("chave") or "").strip()
+            if chave:
+                gravar_env({var_da_chave(pid): chave})
+            gravar_estado(estado)
+            msg = aplicar_mudanca()
+            return self.responder_json(
+                {"ok": True, "id": pid,
+                 "mensagem": f"{limpo['nome']} adicionado à fila. {msg}"})
+
+        m = re.fullmatch(r"/api/provedores/([a-f0-9]+)(?:/(excluir|mover|testar))?", rota)
+        if m:
+            pid, acao = m.group(1), m.group(2)
+            estado = ler_estado()
+            prov = achar_provedor(estado, pid)
+            if not prov:
+                return self.responder_json(
+                    {"ok": False, "mensagem": "Provedor não encontrado."}, 404)
+            if acao == "testar":
+                limpo, erro = validar_provedor(dados)
+                if erro:
+                    return self.responder_json({"ok": False, "mensagem": erro})
+                chave = (dados.get("chave") or "").strip() or \
+                    ler_env().get(var_da_chave(pid), "")
+                ok, msg = testar(limpo["endereco"], limpo["modelo"], chave)
+                return self.responder_json({"ok": ok, "mensagem": msg})
+            if acao == "excluir":
+                estado["provedores"] = [
+                    p for p in estado["provedores"] if p["id"] != pid]
+                gravar_estado(estado)
+                gravar_env({}, remover=(var_da_chave(pid),))
+                msg = aplicar_mudanca()
+                return self.responder_json(
+                    {"ok": True, "mensagem": f"Provedor excluído. {msg}"})
+            if acao == "mover":
+                lista = estado["provedores"]
+                i = lista.index(prov)
+                j = i - 1 if dados.get("direcao") == "subir" else i + 1
+                if 0 <= j < len(lista):
+                    lista[i], lista[j] = lista[j], lista[i]
+                    gravar_estado(estado)
+                    msg = aplicar_mudanca()
                 else:
-                    ok, msg = desligar_proxy()
-                self.responder_json({"ok": ok, "mensagem": msg})
-            elif self.path == "/api/testar":
-                ok, msg = testar_provedor(
-                    dados.get("id", ""),
-                    dados.get("chave", "") or "",
-                    dados.get("personalizado"),
-                )
-                self.responder_json({"ok": ok, "mensagem": msg})
-            elif self.path == "/api/abrir":
-                app = dados.get("app")
-                if app not in ("claude", "opencode"):
-                    self.responder_json({"ok": False, "mensagem": "Programa desconhecido."})
-                else:
-                    ok, msg, comando = abrir_app(app)
-                    self.responder_json({"ok": ok, "mensagem": msg, "comando": comando})
+                    msg = "Já está na ponta da fila."
+                return self.responder_json({"ok": True, "mensagem": msg})
+            # Editar/salvar provedor
+            limpo, erro = validar_provedor(dados)
+            if erro:
+                return self.responder_json({"ok": False, "mensagem": erro})
+            prov.update(limpo)
+            prov["ligado"] = bool(dados.get("ligado", prov.get("ligado", True)))
+            chave = (dados.get("chave") or "").strip()
+            if chave:
+                gravar_env({var_da_chave(pid): chave})
+            gravar_estado(estado)
+            msg = aplicar_mudanca()
+            return self.responder_json({"ok": True, "mensagem": msg})
+
+        if rota == "/api/motor":
+            if dados.get("acao") == "ligar":
+                ok, msg = ligar_motor()
+            elif dados.get("acao") == "desligar":
+                ok, msg = desligar_motor()
             else:
-                self.responder_json({"ok": False, "mensagem": "Página não encontrada."}, 404)
-        except Exception as e:  # nunca derrubar o painel por um erro bobo
-            self.responder_json(
-                {"ok": False, "mensagem": f"Deu um erro inesperado: {e}"}, 500
-            )
+                ok, msg = False, "Ação desconhecida."
+            return self.responder_json({"ok": ok, "mensagem": msg})
+
+        if rota == "/api/pasta":
+            caminho = (dados.get("caminho") or "").strip()
+            pasta = Path(caminho).expanduser() if caminho else None
+            if not pasta or not pasta.is_dir():
+                return self.responder_json(
+                    {"ok": False,
+                     "mensagem": "Essa pasta não existe. Confira o caminho."})
+            estado = ler_estado()
+            estado["pasta_projeto"] = str(pasta)
+            gravar_estado(estado)
+            return self.responder_json(
+                {"ok": True, "mensagem": f"Pasta do projeto: {pasta} ✓"})
+
+        if rota == "/api/abrir-opencode":
+            ok, msg, comando = abrir_opencode()
+            return self.responder_json(
+                {"ok": ok, "mensagem": msg, "comando": comando})
+
+        return self.responder_json(
+            {"ok": False, "mensagem": "Não achei isso."}, 404)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Painel APIs Grátis (local)")
-    parser.add_argument("--port", type=int,
-                        default=int(os.environ.get("PAINEL_PORT", PAINEL_PORT)))
-    args = parser.parse_args()
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    servidor = ThreadingHTTPServer(("127.0.0.1", args.port), Painel)
-    print(f"Painel APIs Grátis em http://127.0.0.1:{args.port} (Ctrl+C para fechar)")
-    try:
-        servidor.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    garantir_master_key()
+    gerar_configs()
+    servidor = ThreadingHTTPServer(("127.0.0.1", PAINEL_PORT), Painel)
+    print(f"Painel APIs Grátis em http://127.0.0.1:{PAINEL_PORT}")
+    servidor.serve_forever()
 
 
 if __name__ == "__main__":
