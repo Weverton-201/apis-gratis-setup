@@ -78,21 +78,28 @@ if ! grep -q "^LITELLM_MASTER_KEY=." "$ENV_FILE"; then
 fi
 
 # 6) Comandos
-# 6a) apis-gratis — abre o painel no navegador (liga se estiver fechado)
+# 6a) apis-gratis — abre o painel no navegador, sempre na versão mais
+#     recente: derruba qualquer painel antigo rodando e sobe um novo.
 cat > "$BIN_DIR/apis-gratis" <<'EOF'
 #!/usr/bin/env bash
-# Abre o painel APIs Grátis (liga o painel se ele estiver fechado).
+# Abre o painel APIs Grátis sempre atualizado: se houver uma cópia mais
+# nova do painel na pasta do projeto, usa ela; derruba o painel que
+# estiver rodando (pode ser código antigo) e sobe um novo.
 set -euo pipefail
 URL="http://127.0.0.1:4001"
-if ! curl -fs -o /dev/null --max-time 2 "$URL/"; then
-  mkdir -p "$HOME/.config/apis-gratis"
-  nohup python3 "$HOME/.config/apis-gratis/painel.py" \
-    >> "$HOME/.config/apis-gratis/painel.log" 2>&1 &
-  for _ in $(seq 1 20); do
-    curl -fs -o /dev/null --max-time 2 "$URL/" && break
-    sleep 0.5
-  done
+PAINEL="$HOME/.config/apis-gratis/painel.py"
+NOVO="$HOME/apis-gratis-setup/painel/painel.py"
+mkdir -p "$HOME/.config/apis-gratis"
+if [ -f "$NOVO" ] && ! cmp -s "$NOVO" "$PAINEL" 2>/dev/null; then
+  cp "$NOVO" "$PAINEL"
 fi
+pkill -f "$PAINEL" >/dev/null 2>&1 || true
+sleep 1
+nohup python3 "$PAINEL" >> "$HOME/.config/apis-gratis/painel.log" 2>&1 &
+for _ in $(seq 1 20); do
+  curl -fs -o /dev/null --max-time 2 "$URL/" && break
+  sleep 0.5
+done
 if [ -n "${DISPLAY:-}" ] && command -v xdg-open >/dev/null 2>&1; then
   xdg-open "$URL" >/dev/null 2>&1 || true
 fi
