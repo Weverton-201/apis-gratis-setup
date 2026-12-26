@@ -620,9 +620,10 @@ def _motor_legado_responde():
 
 
 def motor_responde():
-    if _MOTOR["servidor"] is not None:
-        return True
-    return _motor_legado_responde()
+    # Só o motor novo conta como ligado. O antigo (LiteLLM) respondendo
+    # na porta não pode fingir que está tudo certo: ligar_motor() o
+    # substitui, e a página avisa para clicar em "Ligar motor".
+    return _MOTOR["servidor"] is not None
 
 
 def pid_salvo():
@@ -1085,11 +1086,14 @@ async function atualizarStatus() {
   try {
     const s = await api("/api/estado");
     $("bolinha").className = "bolinha " + (s.motor ? "on" : "off");
-    $("statusTexto").textContent = s.motor ? "Motor ligado ✓" : "Motor desligado";
+    $("statusTexto").textContent = s.motor ? "Motor ligado ✓"
+      : s.motor_legado
+        ? "Motor antigo ligado — clique em Ligar motor para trocar pelo novo"
+        : "Motor desligado";
     $("filaTexto").textContent = s.na_fila === 1
       ? "1 API na fila" : s.na_fila + " APIs na fila";
     $("btnLigar").disabled = s.motor;
-    $("btnDesligar").disabled = !s.motor;
+    $("btnDesligar").disabled = !s.motor && !s.motor_legado;
     $("chkInteligente").checked = s.inteligente !== false;
     $("pastaAtual").innerHTML = s.pasta_projeto
       ? "Pasta escolhida: <strong>" + esc(s.pasta_projeto) + "</strong>"
@@ -1388,6 +1392,7 @@ def estado_publico():
         "pasta_projeto": estado.get("pasta_projeto", ""),
         "inteligente": bool(estado.get("inteligente", True)),
         "motor": motor_responde(),
+        "motor_legado": (not motor_responde()) and _motor_legado_responde(),
         "na_fila": len(fila_ativa(estado, env)),
     }
 
