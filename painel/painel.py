@@ -5,7 +5,7 @@ APIs Grátis — painel local (versão nova, só OpenCode).
 
 Página local, em português simples, para cadastrar manualmente os
 provedores de API que você quiser (nome, endereço, modelo e chave),
-ordenar a fila, testar cada um, ligar o motor (LiteLLM) e abrir o
+ordenar a fila, testar cada um, ligar o motor inteligente e abrir o
 OpenCode na pasta do projeto já usando a fila.
 
 - Nenhum provedor vem cadastrado: a lista começa vazia.
@@ -104,7 +104,8 @@ def garantir_master_key():
 
 
 def estado_padrao():
-    return {"provedores": [], "pasta_projeto": ""}
+    return {"provedores": [], "pasta_projeto": "",
+            "inteligente": True, "saude": {}}
 
 
 def ler_estado():
@@ -112,6 +113,9 @@ def ler_estado():
         dados = json.loads(ESTADO_FILE.read_text(encoding="utf-8"))
         if isinstance(dados, dict) and isinstance(dados.get("provedores"), list):
             dados.setdefault("pasta_projeto", "")
+            dados.setdefault("inteligente", True)
+            if not isinstance(dados.get("saude"), dict):
+                dados["saude"] = {}
             return dados
     except (OSError, ValueError):
         pass
@@ -307,12 +311,300 @@ def gravar_config_opencode_v2():
 
 
 # ---------------------------------------------------------------------------
-# Motor (LiteLLM em 127.0.0.1:4000)
+# Motor: proxy inteligente próprio (127.0.0.1:PROXY_PORT)
+#
+# Substitui o LiteLLM: o OpenCode fala com este proxy (modelo "coder") e
+# ele tenta os provedores um por um, lendo o estado a cada pedido (salvar
+# no painel vale na hora, sem reiniciar). Além de erro HTTP/limite/demora,
+# detecta "ferramenta quebrada": o modelo responde 200 mas escreve a
+# chamada de ferramenta como texto — isso conta como falha e o próximo
+# provedor assume. Cada provedor tem nota de saúde: quem funciona sobe,
+# quem falha desce e fica de castigo por um tempo.
 # ---------------------------------------------------------------------------
-def motor_responde():
-    for caminho, usar_chave in (("/health/liveliness", False), ("/v1/models", True)):
+_MOTOR = {"servidor": None, "thread": None}
+
+CAMPOS_REPASSADOS = (
+    "messages", "tools", "tool_choice", "temperature", "top_p",
+    "max_tokens", "max_completion_tokens", "stop", "presence_penalty",
+    "frequency_penalty", "response_format", "seed", "parallel_tool_calls",
+    "reasoning_effort",
+)
+
+# Sinais de que o modelo escreveu a chamada de ferramenta como texto.
+MARCAS_FERRAMENTA_QUEBRADA = (
+    "[Assistant tool call]", "<value#", "<function_calls>", "<invoke name=",
+)
+
+
+def _saude_de(estado, pid):
+    saude = estado.setdefault("saude", {})
+    s = saude.get(pid)
+    if not isinstance(s, dict):
+        s = {"pontos": 0, "falhas_seguidas": 0, "castigo_ate": 0,
+             "ultimo_erro": "", "ultimo_sucesso": 0}
+        saude[pid] = s
+    return s
+
+
+def registrar_saude(prov, sucesso, motivo="", quebrada=False):
+    """Atualiza nota/castigo do provedor e grava o estado. Log curto sem
+    chaves e sem conteúdo das mensagens (só provedor, resultado, motivo)."""
+    agora = time.time()
+    with TRAVA:
+        estado = ler_estado()
+        s = _saude_de(estado, prov["id"])
+        if sucesso:
+            s["pontos"] = min(20, s.get("pontos", 0) + 2)
+            s["falhas_seguidas"] = 0
+            s["castigo_ate"] = 0
+            s["ultimo_sucesso"] = agora
+            resultado = "ok"
+        else:
+            s["falhas_seguidas"] = s.get("falhas_seguidas", 0) + 1
+            castigo = {1: 60, 2: 300}.get(s["falhas_seguidas"], 900)
+            if quebrada:
+                s["pontos"] = max(-20, s.get("pontos", 0) - 5)
+                castigo = max(castigo, 300)
+            else:
+                s["pontos"] = max(-20, s.get("pontos", 0) - 3)
+            s["castigo_ate"] = agora + castigo
+            s["ultimo_erro"] = motivo[:120]
+            resultado = f"falha ({motivo}) castigo {castigo}s nota {s['pontos']}"
+        gravar_estado(estado)
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as arq:
+            arq.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} "
+                      f"{prov['nome']}: {resultado}\n")
+    except OSError:
+        pass
+
+
+def ordem_tentativa(estado, env):
+    """Ordem de tentativa dos provedores ligados com chave. Com a troca
+    inteligente ligada: nota maior primeiro (desempate = ordem manual) e
+    quem está de castigo vai pro fim (só tenta se os outros falharem)."""
+    fila = fila_ativa(estado, env)
+    if not estado.get("inteligente", True):
+        return fila
+    agora = time.time()
+    saude = estado.get("saude") or {}
+
+    def chave(item):
+        i, prov = item
+        s = saude.get(prov["id"]) or {}
+        de_castigo = 1 if (s.get("castigo_ate") or 0) > agora else 0
+        return (de_castigo, -(s.get("pontos") or 0), i)
+
+    return [prov for _, prov in sorted(enumerate(fila), key=chave)]
+
+
+def _texto_do_content(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        partes = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                partes.append(item["text"])
+        return "".join(partes)
+    return ""
+
+
+def tentar_provedor(prov, chave, pedido):
+    """Uma tentativa num provedor. Devolve (ok, dados, motivo, quebrada).
+    O upstream é chamado sem streaming (buffer) para dar tempo de
+    detectar ferramenta quebrada antes de responder ao OpenCode."""
+    corpo = {k: pedido[k] for k in CAMPOS_REPASSADOS if k in pedido}
+    corpo["model"] = prov["modelo"]
+    corpo["stream"] = False
+    for tentativa in range(2):
+        req = urllib.request.Request(
+            limpar_endereco(prov["endereco"]) + "/chat/completions",
+            data=json.dumps(corpo).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {chave}",
+                     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
+                                   "APIsGratis/1.0"},
+            method="POST")
         try:
-            req = urllib.request.Request(f"http://127.0.0.1:{PROXY_PORT}{caminho}")
+            with urllib.request.urlopen(req, timeout=FILA_TIMEOUT) as resp:
+                bruto = resp.read()
+        except urllib.error.HTTPError as e:
+            try:
+                e.read()
+            except OSError:
+                pass
+            if (e.code == 400 and tentativa == 0
+                    and "max_completion_tokens" in corpo):
+                corpo["max_tokens"] = corpo.pop("max_completion_tokens")
+                continue
+            if e.code == 429:
+                return False, None, "limite atingido (429)", False
+            if e.code in (401, 403):
+                return False, None, f"chave recusada ou bloqueada ({e.code})", False
+            return False, None, f"erro {e.code} do provedor", False
+        except OSError as e:
+            if _eh_timeout(e):
+                return False, None, f"demorou mais de {FILA_TIMEOUT}s", False
+            return False, None, "não conectou", False
+        break
+    try:
+        dados = json.loads(bruto.decode("utf-8", "replace"))
+    except ValueError:
+        return False, None, "resposta inválida (não é JSON)", False
+    choices = dados.get("choices") if isinstance(dados, dict) else None
+    if not isinstance(choices, list) or not choices:
+        return False, None, "resposta vazia (sem choices)", False
+    mensagem = choices[0].get("message") or {}
+    tool_calls = mensagem.get("tool_calls")
+    texto = _texto_do_content(mensagem.get("content"))
+    if any(marca in texto for marca in MARCAS_FERRAMENTA_QUEBRADA):
+        return False, None, "ferramenta quebrada (chamada escrita como texto)", True
+    if pedido.get("tools") and not tool_calls and not texto.strip():
+        return False, None, "resposta vazia sem ferramenta", True
+    if not tool_calls and not texto.strip():
+        return False, None, "resposta vazia", False
+    return True, dados, "", False
+
+
+def _chunks_sse(dados):
+    """Sintetiza o streaming (SSE) a partir da resposta completa."""
+    escolha = (dados.get("choices") or [{}])[0]
+    mensagem = escolha.get("message") or {}
+    base = {"id": dados.get("id") or "chatcmpl-apis-gratis",
+            "object": "chat.completion.chunk",
+            "created": dados.get("created") or int(time.time()),
+            "model": "coder"}
+
+    def chunk(delta, finish=None, usage=None):
+        c = dict(base)
+        c["choices"] = [{"index": 0, "delta": delta,
+                         "finish_reason": finish}]
+        if usage is not None:
+            c["usage"] = usage
+        return f"data: {json.dumps(c, ensure_ascii=False)}\n\n"
+
+    yield chunk({"role": "assistant", "content": ""})
+    texto = _texto_do_content(mensagem.get("content"))
+    if texto:
+        yield chunk({"content": texto})
+    tool_calls = mensagem.get("tool_calls") or []
+    if tool_calls:
+        delta_calls = []
+        for i, tc in enumerate(tool_calls):
+            funcao = tc.get("function") or {}
+            argumentos = funcao.get("arguments")
+            if not isinstance(argumentos, str):
+                argumentos = json.dumps(argumentos or {}, ensure_ascii=False)
+            delta_calls.append({
+                "index": i,
+                "id": tc.get("id") or f"call_{i}",
+                "type": tc.get("type") or "function",
+                "function": {"name": funcao.get("name") or "",
+                             "arguments": argumentos},
+            })
+        yield chunk({"tool_calls": delta_calls})
+    finish = escolha.get("finish_reason") or (
+        "tool_calls" if tool_calls else "stop")
+    yield chunk({}, finish=finish)
+    if dados.get("usage"):
+        c = dict(base)
+        c["choices"] = []
+        c["usage"] = dados["usage"]
+        yield f"data: {json.dumps(c, ensure_ascii=False)}\n\n"
+    yield "data: [DONE]\n\n"
+
+
+class Proxy(BaseHTTPRequestHandler):
+    """Motor inteligente: POST /v1/chat/completions, GET /v1/models."""
+
+    def log_message(self, *args):
+        pass  # sem registro de acessos (e nenhuma chave em log)
+
+    def _json(self, dados, status=200):
+        corpo = json.dumps(dados, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(corpo)))
+        self.end_headers()
+        self.wfile.write(corpo)
+
+    def _autorizado(self):
+        esperado = "Bearer " + garantir_master_key()
+        return (self.headers.get("Authorization") or "") == esperado
+
+    def do_GET(self):
+        rota = urllib.parse.urlparse(self.path).path
+        if rota == "/health/liveliness":
+            return self._json({"status": "ok"})
+        if rota == "/v1/models":
+            if not self._autorizado():
+                return self._json({"error": {"message": "Chave-mestra "
+                    "inválida.", "code": 401}}, 401)
+            return self._json({"object": "list", "data": [
+                {"id": "coder", "object": "model",
+                 "owned_by": "apis-gratis"}]})
+        return self._json({"error": {"message": "Não achei isso.",
+                                     "code": 404}}, 404)
+
+    def do_POST(self):
+        rota = urllib.parse.urlparse(self.path).path
+        if rota != "/v1/chat/completions":
+            return self._json({"error": {"message": "Não achei isso.",
+                                         "code": 404}}, 404)
+        if not self._autorizado():
+            return self._json({"error": {"message": "Chave-mestra "
+                "inválida.", "code": 401}}, 401)
+        try:
+            tamanho = int(self.headers.get("Content-Length") or 0)
+            pedido = json.loads(self.rfile.read(tamanho) or b"{}")
+            if not isinstance(pedido, dict):
+                raise ValueError
+        except (ValueError, OSError):
+            return self._json({"error": {"message": "Pedido inválido.",
+                                         "code": 400}}, 400)
+        estado = ler_estado()
+        env = ler_env()
+        fila = ordem_tentativa(estado, env)
+        if not fila:
+            return self._json({"error": {"message":
+                "Nenhuma API ligada com chave na fila. Abra o painel "
+                "APIs Grátis e cadastre/ligue um provedor.",
+                "code": 502}}, 502)
+        motivos = []
+        for prov in fila:
+            chave = env.get(var_da_chave(prov["id"]), "").strip()
+            ok, dados, motivo, quebrada = tentar_provedor(prov, chave, pedido)
+            registrar_saude(prov, ok, motivo, quebrada)
+            if not ok:
+                motivos.append(f"{prov['nome']}: {motivo}")
+                continue
+            dados["model"] = "coder"
+            if pedido.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for parte in _chunks_sse(dados):
+                    self.wfile.write(parte.encode("utf-8"))
+                    self.wfile.flush()
+                return
+            return self._json(dados)
+        mensagem = ("Todas as APIs da fila falharam agora. "
+                    + " · ".join(motivos))
+        return self._json({"error": {"message": mensagem, "code": 502},
+                           "mensagem": mensagem}, 502)
+
+
+def _motor_legado_responde():
+    """Motor antigo (LiteLLM de versão anterior) ainda na porta?"""
+    for caminho, usar_chave in (("/health/liveliness", False),
+                                ("/v1/models", True)):
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{PROXY_PORT}{caminho}")
             chave = ler_env().get("LITELLM_MASTER_KEY", "")
             if usar_chave and chave:
                 req.add_header("Authorization", f"Bearer {chave}")
@@ -325,6 +617,12 @@ def motor_responde():
         except OSError:
             continue
     return False
+
+
+def motor_responde():
+    if _MOTOR["servidor"] is not None:
+        return True
+    return _motor_legado_responde()
 
 
 def pid_salvo():
@@ -354,44 +652,7 @@ def achar_binario(nome, *extras):
     return None
 
 
-def ligar_motor():
-    if motor_responde():
-        return True, "O motor já estava ligado."
-    fila = gerar_configs()
-    if not fila:
-        return False, ("Adicione pelo menos um provedor ligado com chave "
-                       "antes de ligar o motor.")
-    binario = achar_binario("litellm", HOME / ".local" / "bin" / "litellm")
-    if not binario:
-        return False, ("Não achei o LiteLLM instalado. Rode o instalador "
-                       "de novo (comando no README).")
-    garantir_master_key()
-    env = dict(os.environ)
-    env.update({k: v for k, v in ler_env().items() if v})
-    env["PATH"] = str(HOME / ".local" / "bin") + os.pathsep + env.get("PATH", "")
-    # Endereços locais nunca passam por proxy da rede (e um NO_PROXY
-    # estranho no ambiente não pode derrubar o motor).
-    env["NO_PROXY"] = "127.0.0.1,localhost"
-    env["no_proxy"] = "127.0.0.1,localhost"
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    log = open(LOG_FILE, "ab")
-    proc = subprocess.Popen(
-        [binario, "--config", str(CONFIG_YAML),
-         "--host", "127.0.0.1", "--port", str(PROXY_PORT)],
-        stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-        env=env, start_new_session=True)
-    PID_FILE.write_text(str(proc.pid), encoding="utf-8")
-    for _ in range(120):  # espera até ~60s o motor responder
-        if motor_responde():
-            return True, "Motor ligado! Já pode abrir o OpenCode."
-        if proc.poll() is not None:
-            break
-        time.sleep(0.5)
-    return False, ("O motor não respondeu. Veja o registro em "
-                   "~/.config/apis-gratis/proxy.log ou tente de novo.")
-
-
-def desligar_motor():
+def _matar_motor_legado():
     pid = pid_salvo()
     if pid and processo_vivo(pid):
         try:
@@ -414,20 +675,58 @@ def desligar_motor():
         PID_FILE.unlink()
     except OSError:
         pass
+
+
+def ligar_motor():
+    if _MOTOR["servidor"] is not None:
+        return True, "O motor já estava ligado."
+    fila = gerar_configs()
+    if not fila:
+        return False, ("Adicione pelo menos um provedor ligado com chave "
+                       "antes de ligar o motor.")
+    garantir_master_key()
+    if _motor_legado_responde():
+        _matar_motor_legado()  # libera a porta do motor antigo (LiteLLM)
+        for _ in range(20):
+            if not _motor_legado_responde():
+                break
+            time.sleep(0.25)
+    try:
+        servidor = ThreadingHTTPServer(("127.0.0.1", PROXY_PORT), Proxy)
+    except OSError:
+        return False, (f"A porta {PROXY_PORT} já está ocupada por outro "
+                       "programa. Feche o programa que está usando essa "
+                       "porta (ou desligue o motor antigo) e tente de novo.")
+    servidor.daemon_threads = True
+    thread = threading.Thread(target=servidor.serve_forever,
+                              name="motor-inteligente", daemon=True)
+    thread.start()
+    _MOTOR["servidor"] = servidor
+    _MOTOR["thread"] = thread
+    return True, "Motor ligado! Já pode abrir o OpenCode."
+
+
+def desligar_motor():
+    servidor = _MOTOR["servidor"]
+    if servidor is not None:
+        _MOTOR["servidor"] = None
+        _MOTOR["thread"] = None
+        servidor.shutdown()
+        servidor.server_close()
+    _matar_motor_legado()
     return True, "Motor desligado."
 
 
 def aplicar_mudanca():
-    """Depois de salvar provedores/ordem: regenera as configs e, se o
-    motor estiver ligado, reinicia para a mudança valer na hora."""
-    fila = gerar_configs()
-    if motor_responde() or processo_vivo(pid_salvo()):
-        desligar_motor()
-        if not fila:
-            return "Salvo. O motor foi desligado porque a fila ficou vazia."
+    """Depois de salvar provedores/ordem: regenera as configs. O proxy
+    lê o estado a cada pedido, então não precisa reiniciar o motor —
+    exceto se quem estiver na porta for o motor antigo (LiteLLM), que
+    é trocado pelo proxy inteligente na hora."""
+    gerar_configs()
+    if _MOTOR["servidor"] is None and _motor_legado_responde():
         ok, msg = ligar_motor()
         if ok:
-            return "Salvo e motor reiniciado com a fila nova. ✓"
+            return "Salvo e motor inteligente ligado com a fila nova. ✓"
         return f"Salvo, mas o motor não religou: {msg}"
     return "Salvo. ✓"
 
@@ -641,6 +940,8 @@ PAGINA = r"""<!DOCTYPE html>
     width:100%; padding:12px; border-radius:10px; border:1px solid #475569;
     background:#0f172a; color:#e2e8f0; font-size:16px; }
   .salva { color:#4ade80; font-size:14px; margin-top:6px; }
+  .saude { font-size:14px; margin-top:6px; color:#94a3b8; }
+  .saude.boa { color:#4ade80; } .saude.ruim { color:#fbbf24; }
   .cabeca { display:flex; align-items:flex-start; gap:12px; }
   .cabeca h2 { flex:1; }
   .setas button { padding:8px 12px; font-size:18px; }
@@ -689,6 +990,13 @@ PAGINA = r"""<!DOCTYPE html>
       <button class="verde" id="btnLigar">Ligar motor</button>
       <button class="vermelho" id="btnDesligar">Desligar motor</button>
     </div>
+    <label class="liga" style="margin-top:16px">
+      <input type="checkbox" id="chkInteligente" checked>
+      🧠 Troca inteligente de APIs</label>
+    <p class="desc" style="margin-top:6px">Ligado: quem responde bem sobe
+       na fila; quem dá erro, bate o limite, demora ou quebra a ferramenta
+       desce e fica de castigo por um tempo. Desligado: vale só a ordem
+       que você montou arrastando.</p>
     <div class="msg" id="msgMotor"></div>
   </div>
 
@@ -696,7 +1004,8 @@ PAGINA = r"""<!DOCTYPE html>
     <h2>Suas APIs (a fila)</h2>
     <p class="desc">A ordem importa: a primeira é a principal; se ela falhar,
        a segunda assume, e assim por diante. Arraste pelo ☰ para mudar a
-       ordem (ou use as setinhas ↑ ↓).
+       ordem (ou use as setinhas ↑ ↓). Com a 🧠 troca inteligente ligada,
+       a nota de saúde de cada uma ajusta a ordem sozinha.
        Só entram na fila as ligadas e com chave salva.</p>
     <div id="lista"></div>
     <div id="formNovo" style="display:none">
@@ -781,6 +1090,7 @@ async function atualizarStatus() {
       ? "1 API na fila" : s.na_fila + " APIs na fila";
     $("btnLigar").disabled = s.motor;
     $("btnDesligar").disabled = !s.motor;
+    $("chkInteligente").checked = s.inteligente !== false;
     $("pastaAtual").innerHTML = s.pasta_projeto
       ? "Pasta escolhida: <strong>" + esc(s.pasta_projeto) + "</strong>"
       : "Nenhuma pasta escolhida ainda.";
@@ -788,6 +1098,22 @@ async function atualizarStatus() {
   } catch (e) {
     $("statusTexto").textContent = "Não consegui falar com o painel";
   }
+}
+
+function seloSaude(p) {
+  const s = p.saude || {};
+  const nota = s.pontos ?? 0;
+  if (s.castigo_ate && s.castigo_ate * 1000 > Date.now()) {
+    const hora = new Date(s.castigo_ate * 1000)
+      .toLocaleTimeString("pt-BR", {hour: "2-digit", minute: "2-digit"});
+    return `<div class="saude ruim">😴 De castigo até ${hora} (nota ${nota})` +
+      (s.ultimo_erro ? ` — último erro: ${esc(s.ultimo_erro)}` : "") + `</div>`;
+  }
+  if (nota < 0 || s.ultimo_erro) {
+    return `<div class="saude ruim">⚠️ Nota ${nota}` +
+      (s.ultimo_erro ? ` — último erro: ${esc(s.ultimo_erro)}` : "") + `</div>`;
+  }
+  return `<div class="saude boa">✅ Funcionando bem (nota ${nota})</div>`;
 }
 
 function cardProvedor(p, posicao, total) {
@@ -815,6 +1141,7 @@ function cardProvedor(p, posicao, total) {
     <label>Chave</label>
     <input type="password" class="f-chave" placeholder="Cole aqui só para trocar a chave" autocomplete="off">
     ${salva}
+    ${seloSaude(p)}
     <div class="linha" style="margin-top:16px">
       <button class="verde" data-acao="salvar">Salvar</button>
       <button class="azul" data-acao="testar">Testar</button>
@@ -966,6 +1293,10 @@ $("btnDesligar").onclick = async () => {
   mostrarMsg("msgMotor", await api("/api/motor", {acao: "desligar"}));
   atualizarStatus();
 };
+$("chkInteligente").onchange = async (ev) => {
+  mostrarMsg("msgMotor",
+    await api("/api/inteligente", {ligado: ev.target.checked}));
+};
 
 async function navegarPasta(caminho) {
   const r = await api("/api/pastas?caminho=" + encodeURIComponent(caminho || ""));
@@ -1047,11 +1378,15 @@ def estado_publico():
             "ligado": bool(prov.get("ligado")),
             "tem_chave": bool(chave.strip()),
             "chave_final": chave.strip()[-4:] if chave.strip() else "",
+            "saude": (estado.get("saude") or {}).get(prov["id"]) or {
+                "pontos": 0, "falhas_seguidas": 0, "castigo_ate": 0,
+                "ultimo_erro": "", "ultimo_sucesso": 0},
         })
     return {
         "ok": True,
         "provedores": provedores,
         "pasta_projeto": estado.get("pasta_projeto", ""),
+        "inteligente": bool(estado.get("inteligente", True)),
         "motor": motor_responde(),
         "na_fila": len(fila_ativa(estado, env)),
     }
@@ -1202,6 +1537,15 @@ class Painel(BaseHTTPRequestHandler):
             gravar_estado(estado)
             msg = aplicar_mudanca()
             return self.responder_json({"ok": True, "mensagem": msg})
+
+        if rota == "/api/inteligente":
+            estado = ler_estado()
+            estado["inteligente"] = bool(dados.get("ligado", True))
+            gravar_estado(estado)
+            gerar_configs()
+            return self.responder_json({"ok": True, "mensagem":
+                "Troca inteligente ligada. 🧠" if estado["inteligente"]
+                else "Troca inteligente desligada — vale a ordem manual."})
 
         if rota == "/api/motor":
             if dados.get("acao") == "ligar":
