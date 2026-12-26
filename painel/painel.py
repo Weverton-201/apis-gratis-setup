@@ -138,7 +138,8 @@ def limpar_chave(chave):
     """Tira sujeira de copiar/colar das pontas da chave: espaços, aspas
     e pontuação de embrulho como o ")" de "(idx-...sh)". Chaves de API
     não terminam com esses sinais."""
-    return (chave or "").strip().strip("\"'`").strip().rstrip(")]}>,;").strip()
+    limpa = (chave or "").strip().strip("\"'`").strip()
+    return limpa.lstrip("([{<").rstrip(")]}>,;").strip().strip("\"'`").strip()
 
 
 def limpar_endereco(endereco):
@@ -1424,7 +1425,7 @@ def estado_publico():
             "endereco": prov["endereco"], "modelo": prov["modelo"],
             "ligado": bool(prov.get("ligado")),
             "tem_chave": bool(chave.strip()),
-            "chave_final": chave.strip()[-4:] if chave.strip() else "",
+            "chave_final": limpar_chave(chave)[-4:] if limpar_chave(chave) else "",
             "saude": (estado.get("saude") or {}).get(prov["id"]) or {
                 "pontos": 0, "falhas_seguidas": 0, "castigo_ate": 0,
                 "ultimo_erro": "", "ultimo_sucesso": 0},
