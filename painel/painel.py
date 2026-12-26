@@ -1006,7 +1006,8 @@ PAGINA = r"""<!DOCTYPE html>
     <p class="desc">A ordem importa: a primeira é a principal; se ela falhar,
        a segunda assume, e assim por diante. Arraste pelo ☰ para mudar a
        ordem (ou use as setinhas ↑ ↓). Com a 🧠 troca inteligente ligada,
-       a nota de saúde de cada uma ajusta a ordem sozinha.
+       os cartões sobem e descem sozinhos conforme a nota de cada uma —
+       as melhores vão pro topo e quem está de castigo vai pro fim.
        Só entram na fila as ligadas e com chave salva.</p>
     <div id="lista"></div>
     <div id="formNovo" style="display:none">
@@ -1231,9 +1232,41 @@ async function carregar() {
       com nome, endereço, modelo e chave.</div>`;
     return;
   }
-  s.provedores.forEach((p, i) =>
-    lista.appendChild(cardProvedor(p, i + 1, s.provedores.length)));
+  let exibidos = s.provedores.map((p, i) => ({p, manual: i}));
+  if (s.inteligente !== false) {
+    const agora = Date.now() / 1000;
+    exibidos.sort((a, b) => {
+      const sa = a.p.saude || {}, sb = b.p.saude || {};
+      const castigoA = (sa.castigo_ate || 0) > agora ? 1 : 0;
+      const castigoB = (sb.castigo_ate || 0) > agora ? 1 : 0;
+      if (castigoA !== castigoB) return castigoA - castigoB;
+      const nota = (sb.pontos || 0) - (sa.pontos || 0);
+      return nota !== 0 ? nota : a.manual - b.manual;
+    });
+  }
+  exibidos.forEach(({p}, i) =>
+    lista.appendChild(cardProvedor(p, i + 1, exibidos.length)));
 }
+
+// Com a troca inteligente ligada, os cartões se reordenam sozinhos
+// conforme as notas mudam — sem atrapalhar quem está digitando.
+setInterval(async () => {
+  const ativo = document.activeElement;
+  if (ativo && (ativo.tagName === "INPUT" || ativo.tagName === "TEXTAREA"))
+    return;
+  if (document.querySelector(".arrastando")) return;
+  try {
+    const s = await api("/api/estado");
+    if (!s || s.inteligente === false) return;
+    const assinatura = s.provedores
+      .map((p) => p.id + ":" + ((p.saude || {}).pontos || 0) + ":" +
+        (((p.saude || {}).castigo_ate || 0) > Date.now() / 1000 ? 1 : 0))
+      .join(",");
+    if (window._assinaturaSaude && window._assinaturaSaude !== assinatura)
+      carregar();
+    window._assinaturaSaude = assinatura;
+  } catch (e) { /* painel fora do ar: tenta de novo no próximo ciclo */ }
+}, 10000);
 
 function renumerar() {
   const cards = [...document.querySelectorAll("#lista > .card")];
