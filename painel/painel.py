@@ -786,7 +786,7 @@ def testar(endereco, modelo, chave):
             pass
         if e.code == 401:
             return False, ("A chave foi recusada. Confira se copiou a chave "
-                           "inteira, sem espaços.")
+                           f"inteira, sem espaços. {detalhe}").strip()
         if e.code == 403:
             return False, ("O provedor bloqueou a chamada de teste (403), "
                            "sem dizer que a chave é inválida. Pode ser "
