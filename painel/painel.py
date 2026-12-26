@@ -751,7 +751,10 @@ def testar(endereco, modelo, chave):
     corpo = json.dumps({
         "model": modelo,
         "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 5,
+        # Modelos que "pensam" (DeepSeek, Glimmer...) gastam o limite
+        # pensando: com teto pequeno a resposta vem vazia/erro (ex.:
+        # InferDex pede algumas centenas). 256 cobre sem custar quase nada.
+        "max_tokens": 256,
     }).encode("utf-8")
     req = urllib.request.Request(
         limpar_endereco(endereco) + "/chat/completions",
