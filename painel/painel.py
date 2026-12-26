@@ -880,6 +880,7 @@ function cardProvedor(p, posicao, total) {
   div.addEventListener("dragend", async () => {
     div.classList.remove("arrastando");
     div.draggable = false;
+    renumerar();
     const ids = [...document.querySelectorAll("#lista > .card")]
       .map((c) => c.dataset.id);
     const r = await api("/api/ordem", {ids});
@@ -903,6 +904,15 @@ async function carregar() {
     lista.appendChild(cardProvedor(p, i + 1, s.provedores.length)));
 }
 
+function renumerar() {
+  const cards = [...document.querySelectorAll("#lista > .card")];
+  cards.forEach((c, i) => {
+    c.querySelector(".pos").textContent = (i + 1) + "º da fila";
+    c.querySelector('[data-acao="subir"]').disabled = i === 0;
+    c.querySelector('[data-acao="descer"]').disabled = i === cards.length - 1;
+  });
+}
+
 $("lista").addEventListener("dragover", (ev) => {
   ev.preventDefault();
   const arrastando = document.querySelector(".arrastando");
@@ -914,6 +924,7 @@ $("lista").addEventListener("dragover", (ev) => {
     });
   if (depois) $("lista").insertBefore(arrastando, depois);
   else $("lista").appendChild(arrastando);
+  renumerar();
 });
 
 $("btnAdicionar").onclick = () => {
