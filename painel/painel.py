@@ -644,6 +644,10 @@ PAGINA = r"""<!DOCTYPE html>
   .cabeca { display:flex; align-items:flex-start; gap:12px; }
   .cabeca h2 { flex:1; }
   .setas button { padding:8px 12px; font-size:18px; }
+  .alca { cursor:grab; font-size:22px; color:#94a3b8; padding:2px 6px;
+          user-select:none; touch-action:none; }
+  .alca:active { cursor:grabbing; }
+  .arrastando { opacity:.45; border-color:#38bdf8; }
   .liga { display:flex; align-items:center; gap:8px; font-size:16px; font-weight:600;
           margin:0; cursor:pointer; }
   .liga input { width:22px; height:22px; accent-color:#22c55e; }
@@ -691,7 +695,8 @@ PAGINA = r"""<!DOCTYPE html>
   <div class="card">
     <h2>Suas APIs (a fila)</h2>
     <p class="desc">A ordem importa: a primeira é a principal; se ela falhar,
-       a segunda assume, e assim por diante. Use as setinhas ↑ ↓ para mudar.
+       a segunda assume, e assim por diante. Arraste pelo ☰ para mudar a
+       ordem (ou use as setinhas ↑ ↓).
        Só entram na fila as ligadas e com chave salva.</p>
     <div id="lista"></div>
     <div id="formNovo" style="display:none">
@@ -792,6 +797,7 @@ function cardProvedor(p, posicao, total) {
     ? `<div class="salva">🔑 Chave salva ✓ (termina em …${esc(p.chave_final)}) — deixe o campo vazio para manter</div>` : "";
   div.innerHTML = `
     <div class="cabeca">
+      <span class="alca" title="Arraste para mudar a ordem">☰</span>
       <h2><span class="pos">${posicao}º da fila</span> ${esc(p.nome)}</h2>
       <div class="setas linha">
         <button class="cinza" data-acao="subir" ${posicao === 1 ? "disabled" : ""}>↑</button>
@@ -862,6 +868,24 @@ function cardProvedor(p, posicao, total) {
     msg.textContent = r.mensagem; msg.className = "msg " + (r.ok ? "ok" : "erro");
     atualizarStatus();
   };
+  const alca = div.querySelector(".alca");
+  alca.addEventListener("mousedown", () => { div.draggable = true; });
+  alca.addEventListener("touchstart", () => { div.draggable = true; },
+    {passive: true});
+  div.addEventListener("dragstart", (ev) => {
+    div.classList.add("arrastando");
+    ev.dataTransfer.effectAllowed = "move";
+    ev.dataTransfer.setData("text/plain", p.id);
+  });
+  div.addEventListener("dragend", async () => {
+    div.classList.remove("arrastando");
+    div.draggable = false;
+    const ids = [...document.querySelectorAll("#lista > .card")]
+      .map((c) => c.dataset.id);
+    const r = await api("/api/ordem", {ids});
+    if (!r.ok) { msg.textContent = r.mensagem; msg.className = "msg erro"; }
+    carregar();
+  });
   return div;
 }
 
@@ -878,6 +902,19 @@ async function carregar() {
   s.provedores.forEach((p, i) =>
     lista.appendChild(cardProvedor(p, i + 1, s.provedores.length)));
 }
+
+$("lista").addEventListener("dragover", (ev) => {
+  ev.preventDefault();
+  const arrastando = document.querySelector(".arrastando");
+  if (!arrastando) return;
+  const depois = [...document.querySelectorAll("#lista > .card:not(.arrastando)")]
+    .find((c) => {
+      const r = c.getBoundingClientRect();
+      return ev.clientY < r.top + r.height / 2;
+    });
+  if (depois) $("lista").insertBefore(arrastando, depois);
+  else $("lista").appendChild(arrastando);
+});
 
 $("btnAdicionar").onclick = () => {
   $("formNovo").style.display = "block";
@@ -1092,6 +1129,20 @@ class Painel(BaseHTTPRequestHandler):
             return self.responder_json(
                 {"ok": True, "id": pid,
                  "mensagem": f"{limpo['nome']} adicionado à fila. {msg}"})
+
+        if rota == "/api/ordem":
+            estado = ler_estado()
+            ids = dados.get("ids") or []
+            atuais = [p["id"] for p in estado["provedores"]]
+            if sorted(ids) != sorted(atuais) or len(ids) != len(atuais):
+                return self.responder_json(
+                    {"ok": False,
+                     "mensagem": "A lista mudou. Recarregue a página e tente de novo."})
+            por_id = {p["id"]: p for p in estado["provedores"]}
+            estado["provedores"] = [por_id[i] for i in ids]
+            gravar_estado(estado)
+            msg = aplicar_mudanca()
+            return self.responder_json({"ok": True, "mensagem": msg})
 
         m = re.fullmatch(r"/api/provedores/([a-f0-9]+)(?:/(excluir|mover|testar))?", rota)
         if m:
