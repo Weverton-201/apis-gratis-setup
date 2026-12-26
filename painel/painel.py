@@ -134,6 +134,13 @@ def var_da_chave(pid):
     return f"PROV_{pid.upper()}_API_KEY"
 
 
+def limpar_chave(chave):
+    """Tira sujeira de copiar/colar das pontas da chave: espaços, aspas
+    e pontuação de embrulho como o ")" de "(idx-...sh)". Chaves de API
+    não terminam com esses sinais."""
+    return (chave or "").strip().strip("\"'`").strip().rstrip(")]}>,;").strip()
+
+
 def limpar_endereco(endereco):
     endereco = (endereco or "").strip().rstrip("/")
     if endereco.endswith("/chat/completions"):
@@ -574,7 +581,7 @@ class Proxy(BaseHTTPRequestHandler):
                 "code": 502}}, 502)
         motivos = []
         for prov in fila:
-            chave = env.get(var_da_chave(prov["id"]), "").strip()
+            chave = limpar_chave(env.get(var_da_chave(prov["id"]), ""))
             ok, dados, motivo, quebrada = tentar_provedor(prov, chave, pedido)
             registrar_saude(prov, ok, motivo, quebrada)
             if not ok:
@@ -1508,7 +1515,7 @@ class Painel(BaseHTTPRequestHandler):
                 "id": pid, **limpo,
                 "ligado": bool(dados.get("ligado", True)),
             })
-            chave = (dados.get("chave") or "").strip()
+            chave = limpar_chave(dados.get("chave"))
             if chave:
                 gravar_env({var_da_chave(pid): chave})
             gravar_estado(estado)
@@ -1543,8 +1550,8 @@ class Painel(BaseHTTPRequestHandler):
                 limpo, erro = validar_provedor(dados)
                 if erro:
                     return self.responder_json({"ok": False, "mensagem": erro})
-                chave = (dados.get("chave") or "").strip() or \
-                    ler_env().get(var_da_chave(pid), "")
+                chave = limpar_chave(dados.get("chave")) or \
+                    limpar_chave(ler_env().get(var_da_chave(pid), ""))
                 ok, msg = testar(limpo["endereco"], limpo["modelo"], chave)
                 return self.responder_json({"ok": ok, "mensagem": msg})
             if acao == "excluir":
@@ -1572,7 +1579,7 @@ class Painel(BaseHTTPRequestHandler):
                 return self.responder_json({"ok": False, "mensagem": erro})
             prov.update(limpo)
             prov["ligado"] = bool(dados.get("ligado", prov.get("ligado", True)))
-            chave = (dados.get("chave") or "").strip()
+            chave = limpar_chave(dados.get("chave"))
             if chave:
                 gravar_env({var_da_chave(pid): chave})
             gravar_estado(estado)
