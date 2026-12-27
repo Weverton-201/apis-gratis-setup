@@ -43,7 +43,7 @@ PID_FILE = CONFIG_DIR / "proxy.pid"
 LOG_FILE = CONFIG_DIR / "proxy.log"
 PAINEL_PORT = int(os.environ.get("PAINEL_PORT", "4001"))
 PROXY_PORT = int(os.environ.get("PROXY_PORT", "4000"))
-TESTE_TIMEOUT = int(os.environ.get("PAINEL_TESTE_TIMEOUT", "120"))
+TESTE_TIMEOUT = int(os.environ.get("PAINEL_TESTE_TIMEOUT", "45"))
 FILA_TIMEOUT = 60  # segundos por provedor na fila antes de passar ao próximo
 
 TRAVA = threading.Lock()
@@ -1176,17 +1176,22 @@ function cardProvedor(p, posicao, total) {
 
   div.querySelector('[data-acao="salvar"]').onclick = async (ev) => {
     const btn = ev.target;
-    btn.disabled = true; btn.textContent = "Testando…";
+    const btnTestar = div.querySelector('[data-acao="testar"]');
+    btn.disabled = true; btn.textContent = "Testando… até 45s";
+    btnTestar.disabled = true;
     msg.textContent = "Testando antes de salvar — só entra se passar.";
     msg.className = "msg";
     const r = await api("/api/provedores/" + p.id, lerForm());
     msg.textContent = r.mensagem; msg.className = "msg " + (r.ok ? "ok" : "erro");
     if (r.ok) carregar();
     btn.disabled = false; btn.textContent = "Salvar";
+    btnTestar.disabled = false;
   };
   div.querySelector('[data-acao="testar"]').onclick = async (ev) => {
     const btn = ev.target;
-    btn.disabled = true; btn.textContent = "Testando… pode demorar até 2 min";
+    const btnSalvar = div.querySelector('[data-acao="salvar"]');
+    btn.disabled = true; btn.textContent = "Testando… até 45s";
+    btnSalvar.disabled = true;
     msg.textContent = ""; msg.className = "msg";
     try {
       const r = await api("/api/provedores/" + p.id + "/testar", lerForm());
@@ -1195,6 +1200,7 @@ function cardProvedor(p, posicao, total) {
       msg.textContent = "Erro ao testar."; msg.className = "msg erro";
     }
     btn.disabled = false; btn.textContent = "Testar";
+    btnSalvar.disabled = false;
   };
   div.querySelector('[data-acao="excluir"]').onclick = async () => {
     if (!confirm("Excluir " + p.nome + " da fila? A chave salva dele também será apagada.")) return;
@@ -1658,6 +1664,11 @@ def main():
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     garantir_master_key()
     gerar_configs()
+    try:
+        ok_motor, msg_motor = ligar_motor()
+        print("Motor:", msg_motor)
+    except Exception as e:
+        print("Motor não ligou sozinho:", e)
     servidor = ThreadingHTTPServer(("127.0.0.1", PAINEL_PORT), Painel)
     print(f"Painel APIs Grátis em http://127.0.0.1:{PAINEL_PORT}")
     servidor.serve_forever()
