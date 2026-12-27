@@ -1175,11 +1175,14 @@ function cardProvedor(p, posicao, total) {
   });
 
   div.querySelector('[data-acao="salvar"]').onclick = async (ev) => {
-    ev.target.disabled = true;
+    const btn = ev.target;
+    btn.disabled = true; btn.textContent = "Testando…";
+    msg.textContent = "Testando antes de salvar — só entra se passar.";
+    msg.className = "msg";
     const r = await api("/api/provedores/" + p.id, lerForm());
     msg.textContent = r.mensagem; msg.className = "msg " + (r.ok ? "ok" : "erro");
     if (r.ok) carregar();
-    ev.target.disabled = false;
+    btn.disabled = false; btn.textContent = "Salvar";
   };
   div.querySelector('[data-acao="testar"]').onclick = async (ev) => {
     const btn = ev.target;
@@ -1201,13 +1204,14 @@ function cardProvedor(p, posicao, total) {
   };
   for (const direcao of ["subir", "descer"]) {
     div.querySelector(`[data-acao="${direcao}"]`).onclick = async () => {
-      await api("/api/provedores/" + p.id, lerForm());
+      await api("/api/provedores/" + p.id, {...lerForm(), sem_teste: true});
       await api("/api/provedores/" + p.id + "/mover", {direcao});
       carregar();
     };
   }
   div.querySelector(".f-ligado").onchange = async () => {
-    const r = await api("/api/provedores/" + p.id, lerForm());
+    const r = await api("/api/provedores/" + p.id,
+                        {...lerForm(), sem_teste: true});
     msg.textContent = r.mensagem; msg.className = "msg " + (r.ok ? "ok" : "erro");
     atualizarStatus();
   };
@@ -1312,7 +1316,9 @@ $("btnAdicionarCancelar").onclick = () => {
   $("btnAdicionar").style.display = "block";
 };
 $("btnAdicionarConfirmar").onclick = async (ev) => {
-  ev.target.disabled = true;
+  ev.target.disabled = true; ev.target.textContent = "Testando…";
+  mostrarMsg("msgNovo", {ok: true,
+    mensagem: "Testando antes de adicionar — só entra na fila se passar."});
   const r = await api("/api/provedores", {
     nome: $("novoNome").value,
     endereco: $("novoEndereco").value,
@@ -1321,7 +1327,7 @@ $("btnAdicionarConfirmar").onclick = async (ev) => {
     ligado: true,
   });
   mostrarMsg("msgNovo", r);
-  ev.target.disabled = false;
+  ev.target.disabled = false; ev.target.textContent = "Adicionar à fila";
   if (r.ok) {
     $("novoNome").value = $("novoEndereco").value =
       $("novoModelo").value = $("novoChave").value = "";
@@ -1510,6 +1516,15 @@ class Painel(BaseHTTPRequestHandler):
             limpo, erro = validar_provedor(dados)
             if erro:
                 return self.responder_json({"ok": False, "mensagem": erro})
+            chave_nova = limpar_chave(dados.get("chave"))
+            ok_teste, msg_teste = testar(
+                limpo["endereco"], limpo["modelo"], chave_nova)
+            if not ok_teste:
+                return self.responder_json(
+                    {"ok": False,
+                     "mensagem": f"Não adicionei: o teste falhou. {msg_teste} "
+                                 "Corrija e tente de novo — ele continua "
+                                 "aqui na tela, fora da fila."})
             estado = ler_estado()
             pid = secrets.token_hex(4)
             estado["provedores"].append({
@@ -1574,10 +1589,22 @@ class Painel(BaseHTTPRequestHandler):
                 else:
                     msg = "Já está na ponta da fila."
                 return self.responder_json({"ok": True, "mensagem": msg})
-            # Editar/salvar provedor
+            # Editar/salvar provedor: só salva se o teste passar, para um
+            # provedor quebrado não entrar/subir na fila. Ligar/desligar e
+            # setinhas mandam sem_teste (não mudam endereço/modelo/chave).
             limpo, erro = validar_provedor(dados)
             if erro:
                 return self.responder_json({"ok": False, "mensagem": erro})
+            if not dados.get("sem_teste"):
+                chave_teste = limpar_chave(dados.get("chave")) or \
+                    limpar_chave(ler_env().get(var_da_chave(pid), ""))
+                ok_teste, msg_teste = testar(
+                    limpo["endereco"], limpo["modelo"], chave_teste)
+                if not ok_teste:
+                    return self.responder_json(
+                        {"ok": False,
+                         "mensagem": f"Não salvei: o teste falhou. {msg_teste} "
+                                     "Nada mudou na fila nem na posição."})
             prov.update(limpo)
             prov["ligado"] = bool(dados.get("ligado", prov.get("ligado", True)))
             chave = limpar_chave(dados.get("chave"))
