@@ -105,7 +105,7 @@ def garantir_master_key():
 
 def estado_padrao():
     return {"provedores": [], "pasta_projeto": "",
-            "inteligente": True, "saude": {}}
+            "inteligente": True, "saude": {}, "codegraph": False}
 
 
 def ler_estado():
@@ -114,6 +114,7 @@ def ler_estado():
         if isinstance(dados, dict) and isinstance(dados.get("provedores"), list):
             dados.setdefault("pasta_projeto", "")
             dados.setdefault("inteligente", True)
+            dados.setdefault("codegraph", False)
             if not isinstance(dados.get("saude"), dict):
                 dados["saude"] = {}
             return dados
@@ -814,6 +815,142 @@ def testar(endereco, modelo, chave):
 
 
 # ---------------------------------------------------------------------------
+# CodeGraph: mapa do código (100% local) que o OpenCode consulta via MCP
+#
+# O CodeGraph (colbymchenry/codegraph) indexa o projeto numa pasta
+# .codegraph/ e o próprio OpenCode lança o servidor MCP dele ao abrir
+# (entrada "codegraph" em mcp.servers no opencode.json). O painel só
+# instala o programa, faz a ligação com o OpenCode e garante o mapa da
+# pasta escolhida antes de abrir. Nada sai do computador; a telemetria
+# anônima dele é desligada na instalação.
+# ---------------------------------------------------------------------------
+CODEGRAPH_INSTALADOR = (
+    "curl -fsSL https://raw.githubusercontent.com/colbymchenry/"
+    "codegraph/main/install.sh | sh")
+CODEGRAPH_TIMEOUT_INSTALAR = 300
+CODEGRAPH_TIMEOUT_INIT = 180
+
+
+def binario_codegraph():
+    return achar_binario("codegraph", HOME / ".local" / "bin" / "codegraph")
+
+
+def _env_codegraph():
+    env = dict(os.environ)
+    env["PATH"] = (str(HOME / ".local" / "bin") + os.pathsep
+                   + str(HOME / ".opencode" / "bin") + os.pathsep
+                   + env.get("PATH", ""))
+    env["CODEGRAPH_TELEMETRY"] = "0"
+    return env
+
+
+def _resumo_erro(saida, limite=300):
+    """Últimas linhas úteis de uma saída de comando, sem códigos de cor,
+    para mostrar o erro real sem despejar a tela inteira no painel."""
+    texto = re.sub(r"\x1b\[[0-9;]*m", "", saida or "")
+    linhas = [linha.strip(" │◇◆●┌└├─╮╯") for linha in texto.splitlines()]
+    linhas = [linha for linha in linhas if linha]
+    return " ".join(linhas[-3:])[-limite:]
+
+
+def _rodar_codegraph(argv, timeout, cwd=None):
+    """Roda um comando e devolve (ok, resumo_da_saida)."""
+    try:
+        proc = subprocess.run(argv, cwd=cwd, env=_env_codegraph(),
+                              capture_output=True, text=True,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, f"demorou mais de {timeout} segundos e foi interrompido"
+    except OSError as e:
+        return False, str(e)
+    saida = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    if proc.returncode != 0:
+        return False, _resumo_erro(saida) or f"código de erro {proc.returncode}"
+    return True, _resumo_erro(saida)
+
+
+def codegraph_configurado():
+    """A entrada MCP do CodeGraph já está na config do OpenCode?"""
+    for nome in ("opencode.json", "opencode.jsonc"):
+        arquivo = HOME / ".config" / "opencode" / nome
+        try:
+            dados = json.loads(arquivo.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        servidores = ((dados.get("mcp") or {}).get("servers")
+                      if isinstance(dados, dict) else None)
+        if isinstance(servidores, dict) and "codegraph" in servidores:
+            return True
+    return False
+
+
+def estado_codegraph(estado=None):
+    estado = estado if estado is not None else ler_estado()
+    pasta = (estado.get("pasta_projeto") or "").strip()
+    return {
+        "instalado": bool(binario_codegraph()),
+        "configurado": codegraph_configurado(),
+        "ativado": bool(estado.get("codegraph")),
+        "mapa_na_pasta": bool(pasta) and (Path(pasta) / ".codegraph").is_dir(),
+    }
+
+
+def criar_mapa_codegraph(pasta):
+    """Cria o mapa (.codegraph) da pasta. Devolve (ok, mensagem)."""
+    binario = binario_codegraph()
+    if not binario:
+        return False, "o CodeGraph não está instalado"
+    ok, detalhe = _rodar_codegraph(
+        [binario, "init", "--yes", str(pasta)],
+        CODEGRAPH_TIMEOUT_INIT, cwd=pasta)
+    if ok and (Path(pasta) / ".codegraph").is_dir():
+        return True, "mapa do código criado ✓"
+    return False, detalhe or "o mapa não foi criado"
+
+
+def instalar_codegraph():
+    """Botão Instalar/Ativar: instala o programa (se faltar), liga no
+    OpenCode e já cria o mapa da pasta escolhida, se houver."""
+    if not binario_codegraph():
+        ok, detalhe = _rodar_codegraph(
+            ["bash", "-lc", CODEGRAPH_INSTALADOR],
+            CODEGRAPH_TIMEOUT_INSTALAR)
+        if not ok or not binario_codegraph():
+            return False, ("Não consegui instalar o CodeGraph. O erro foi: "
+                           f"{detalhe}. Confira sua internet e tente de "
+                           "novo — nada mudou no resto do painel.")
+    binario = binario_codegraph()
+    ok, detalhe = _rodar_codegraph(
+        [binario, "install", "--target=opencode", "--location=global",
+         "--yes"], 120)
+    if not ok:
+        return False, ("O CodeGraph instalou, mas não consegui ligar ele "
+                       f"no OpenCode. O erro foi: {detalhe}. Tente de novo "
+                       "pelo botão.")
+    _rodar_codegraph([binario, "telemetry", "off"], 30)
+    estado = ler_estado()
+    estado["codegraph"] = True
+    gravar_estado(estado)
+    # A config do OpenCode acabou de ganhar a entrada do CodeGraph;
+    # regenerar a nossa parte preservando essa entrada (merge).
+    gerar_configs()
+    pasta = (estado.get("pasta_projeto") or "").strip()
+    if pasta and Path(pasta).is_dir() \
+            and not (Path(pasta) / ".codegraph").is_dir():
+        ok_mapa, detalhe_mapa = criar_mapa_codegraph(pasta)
+        if ok_mapa:
+            return True, ("CodeGraph instalado e ligado no OpenCode ✓ "
+                          "E o mapa da sua pasta já foi criado. É só "
+                          "abrir o OpenCode.")
+        return True, ("CodeGraph instalado e ligado no OpenCode ✓ "
+                      f"O mapa da pasta ainda não foi criado ({detalhe_mapa}), "
+                      "mas o painel tenta de novo ao abrir o OpenCode.")
+    return True, ("CodeGraph instalado e ligado no OpenCode ✓ "
+                  "Ao abrir o OpenCode, o painel cria o mapa da pasta "
+                  "do projeto sozinho.")
+
+
+# ---------------------------------------------------------------------------
 # Pasta do projeto e abertura do OpenCode
 # ---------------------------------------------------------------------------
 def listar_pastas(caminho):
@@ -884,6 +1021,17 @@ def abrir_opencode():
         ok, msg = ligar_motor()
         if not ok:
             return False, f"Não consegui ligar o motor antes de abrir: {msg}", None
+    # CodeGraph ativado e pasta ainda sem mapa: cria antes de abrir.
+    # Se falhar, avisa mas abre mesmo assim — mapa é ajuda, não trava.
+    aviso_codegraph = ""
+    if estado.get("codegraph") and binario_codegraph() \
+            and not (Path(pasta) / ".codegraph").is_dir():
+        ok_mapa, detalhe_mapa = criar_mapa_codegraph(pasta)
+        aviso_codegraph = (
+            " 🗺️ Mapa do código criado para esta pasta."
+            if ok_mapa else
+            f" ⚠️ Não consegui criar o mapa do CodeGraph ({detalhe_mapa}); "
+            "o OpenCode abriu sem ele desta vez.")
     comando = comando_opencode(pasta)
     env = dict(os.environ)
     env["PATH"] = (str(HOME / ".local" / "bin") + os.pathsep
@@ -907,11 +1055,13 @@ def abrir_opencode():
                                  start_new_session=True,
                                  stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
-                return True, f"Abrindo o OpenCode em {pasta}…", comando
+                return True, (f"Abrindo o OpenCode em {pasta}…"
+                              f"{aviso_codegraph}"), comando
             except OSError:
                 continue
     return False, ("Não achei um terminal para abrir automaticamente. "
-                   "Copie o comando abaixo e cole num terminal:"), comando
+                   "Copie o comando abaixo e cole num terminal:"
+                   f"{aviso_codegraph}"), comando
 
 
 # ---------------------------------------------------------------------------
@@ -1063,6 +1213,23 @@ PAGINA = r"""<!DOCTYPE html>
     <div class="msg" id="msgPasta"></div>
   </div>
 
+  <div class="card">
+    <h2>🗺️ CodeGraph — mapa do código</h2>
+    <p class="desc">Cria um mapa do seu projeto (onde cada função está e
+       como tudo se conecta) para o OpenCode achar as coisas sem abrir
+       arquivo por arquivo — gasta menos das suas APIs. É 100% local:
+       nada sai do seu computador. Depois de ativar, o painel cria o
+       mapa da pasta do projeto sozinho ao abrir o OpenCode.</p>
+    <div class="status">
+      <div class="bolinha" id="bolinhaCodegraph"></div>
+      <strong id="statusCodegraph">Verificando…</strong>
+    </div>
+    <div class="linha" style="margin-top:14px">
+      <button class="azul" id="btnCodegraph">Instalar e ativar</button>
+    </div>
+    <div class="msg" id="msgCodegraph"></div>
+  </div>
+
   <button class="verde grande" id="btnAbrir">▶ Abrir OpenCode</button>
   <div class="msg" id="msgAbrir"></div>
   <code class="cmd" id="comandoManual" style="display:none"></code>
@@ -1110,6 +1277,18 @@ async function atualizarStatus() {
     $("pastaAtual").innerHTML = s.pasta_projeto
       ? "Pasta escolhida: <strong>" + esc(s.pasta_projeto) + "</strong>"
       : "Nenhuma pasta escolhida ainda.";
+    const cg = s.codegraph || {};
+    const cgPronto = cg.instalado && cg.configurado && cg.ativado;
+    $("bolinhaCodegraph").className = "bolinha " + (cgPronto ? "on" : "off");
+    $("statusCodegraph").textContent = !cg.instalado
+      ? "Ainda não instalado"
+      : cgPronto
+        ? (cg.mapa_na_pasta
+            ? "Ativado ✓ — mapa da pasta pronto"
+            : "Ativado ✓ — o mapa é criado ao abrir o OpenCode")
+        : "Instalado, mas ainda não ativado neste painel";
+    $("btnCodegraph").textContent = cgPronto
+      ? "Reinstalar / reparar" : "Instalar e ativar";
     return s;
   } catch (e) {
     $("statusTexto").textContent = "Não consegui falar com o painel";
@@ -1404,8 +1583,23 @@ async function usarPasta(caminho) {
 $("btnUsarPasta").onclick = () => usarPasta(pastaNavegando);
 $("btnUsarDigitada").onclick = () => usarPasta($("pastaDigitada").value);
 
+$("btnCodegraph").onclick = async (ev) => {
+  ev.target.disabled = true;
+  ev.target.textContent = "Instalando… pode levar 1 a 2 minutos";
+  mostrarMsg("msgCodegraph", {ok: true,
+    mensagem: "Baixando e ligando o CodeGraph no OpenCode. Não feche esta página."});
+  try {
+    mostrarMsg("msgCodegraph", await api("/api/codegraph/instalar", {}));
+  } catch (e) {
+    mostrarMsg("msgCodegraph", {ok: false,
+      mensagem: "A instalação não respondeu. Tente de novo pelo botão."});
+  }
+  ev.target.disabled = false;
+  atualizarStatus();
+};
+
 $("btnAbrir").onclick = async (ev) => {
-  ev.target.disabled = true; ev.target.textContent = "Abrindo…";
+  ev.target.disabled = true; ev.target.textContent = "Abrindo… (se precisar criar o mapa, leva um pouco)";
   const r = await api("/api/abrir-opencode", {});
   mostrarMsg("msgAbrir", r);
   const cmd = $("comandoManual");
@@ -1450,6 +1644,7 @@ def estado_publico():
         "motor": motor_responde(),
         "motor_legado": (not motor_responde()) and _motor_legado_responde(),
         "na_fila": len(fila_ativa(estado, env)),
+        "codegraph": estado_codegraph(estado),
     }
 
 
@@ -1650,6 +1845,10 @@ class Painel(BaseHTTPRequestHandler):
             gravar_estado(estado)
             return self.responder_json(
                 {"ok": True, "mensagem": f"Pasta do projeto: {pasta} ✓"})
+
+        if rota == "/api/codegraph/instalar":
+            ok, msg = instalar_codegraph()
+            return self.responder_json({"ok": ok, "mensagem": msg})
 
         if rota == "/api/abrir-opencode":
             ok, msg, comando = abrir_opencode()
