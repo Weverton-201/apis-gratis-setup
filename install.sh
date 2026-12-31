@@ -100,8 +100,18 @@ for _ in $(seq 1 20); do
   curl -fs -o /dev/null --max-time 2 "$URL/" && break
   sleep 0.5
 done
-if [ -n "${DISPLAY:-}" ] && command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "$URL" >/dev/null 2>&1 || true
+if [ -n "${DISPLAY:-}" ]; then
+  # Abre como janela de aplicativo (sem abas nem barra de endereço),
+  # para parecer um app de verdade e fixar na barra com o ícone certo.
+  NAVEGADOR=""
+  for candidato in google-chrome google-chrome-stable chromium chromium-browser; do
+    if command -v "$candidato" >/dev/null 2>&1; then NAVEGADOR="$candidato"; break; fi
+  done
+  if [ -n "$NAVEGADOR" ]; then
+    nohup "$NAVEGADOR" --app="$URL" --class=ApisGratis >/dev/null 2>&1 &
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$URL" >/dev/null 2>&1 || true
+  fi
 fi
 echo "Painel APIs Grátis: $URL"
 EOF
@@ -151,6 +161,7 @@ Name=APIs Grátis
 Comment=Painel para programar no OpenCode com suas APIs em fila automática
 Exec=$BIN_DIR/apis-gratis
 Icon=$ICON_DIR/apis-gratis.svg
+StartupWMClass=ApisGratis
 Terminal=false
 Categories=Development;
 EOF
@@ -180,8 +191,7 @@ echo ""
 echo "   Se uma API bater o limite, a próxima da fila assume sozinha."
 echo ""
 
-# 9) Abrir o painel no navegador agora (se tiver tela)
-if [ -z "${APIS_GRATIS_SEM_ABRIR:-}" ] && [ -n "${DISPLAY:-}" ] && \
-   command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "http://127.0.0.1:4001" >/dev/null 2>&1 || true
+# 9) Abrir o painel como janela de aplicativo agora (se tiver tela)
+if [ -z "${APIS_GRATIS_SEM_ABRIR:-}" ] && [ -n "${DISPLAY:-}" ]; then
+  "$BIN_DIR/apis-gratis" >/dev/null 2>&1 || true
 fi
