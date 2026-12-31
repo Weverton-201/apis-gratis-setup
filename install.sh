@@ -126,14 +126,31 @@ chmod +x "$BIN_DIR/apis-gratis-start"
 # Comando da versão antiga que não existe mais nesta versão
 rm -f "$BIN_DIR/apis-gratis-claude"
 
-# 7) Atalho no menu de aplicativos do Ubuntu
+# 7) Atalho no menu de aplicativos do Ubuntu, com ícone próprio
+#    (antes era o ícone de terminal, que confundia com o terminal)
+ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
+mkdir -p "$ICON_DIR"
+cat > "$ICON_DIR/apis-gratis.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#g)"/>
+  <circle cx="46" cy="46" r="17" fill="none" stroke="#ffffff" stroke-width="11"/>
+  <path d="M58 58 L96 96 M82 82 L96 68 M70 70 L82 58" stroke="#ffffff"
+        stroke-width="11" stroke-linecap="round" fill="none"/>
+</svg>
+SVG
 cat > "$APPS_DIR/apis-gratis.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=APIs Grátis
 Comment=Painel para programar no OpenCode com suas APIs em fila automática
 Exec=$BIN_DIR/apis-gratis
-Icon=utilities-terminal
+Icon=$ICON_DIR/apis-gratis.svg
 Terminal=false
 Categories=Development;
 EOF
